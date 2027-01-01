@@ -1193,8 +1193,16 @@ function importHostsDialog(): void {
     void saveVault();
     toast(`已导入 ${hosts.length} 台主机${skipped ? `，跳过 ${skipped} 条无效记录` : ''}`, 'success');
   });
+  const fileInput = el('input', { type: 'file', accept: '.json,application/json' });
+  fileInput.addEventListener('change', () => {
+    const f = fileInput.files?.[0];
+    if (!f) return;
+    void f.text().then((t) => { area.value = t; err.clear(); })
+      .catch(() => err.show('读取文件失败'));
+  });
   const body = el('div', { class: 'modal-body' },
-    el('p', { class: 'modal-text' }, '在本机解析校验，导入后加密保存到保险库。'),
+    el('p', { class: 'modal-text' }, '选择 JSON 文件或粘贴 JSON 数组，在本机解析校验，导入后加密保存到保险库。'),
+    field('JSON 文件', fileInput),
     field('JSON 数组', area), err.node,
     el('div', { class: 'modal-actions' }, btn('取消', 'btn', () => modal.close()), doImport));
   const modal = showModal('批量导入主机', body, { wide: true });
@@ -1223,7 +1231,8 @@ function importVaultDialog(): void {
     doImport.disabled = true;
     try {
       const blob = JSON.parse(await file.text()) as VaultBlob;
-      if (blob.format !== 1 || !blob.payload || !blob.wrappedKey) { err.show('不是有效的保险库文件'); return; }
+      if (Array.isArray(blob)) { err.show('这是主机 JSON 数组，请用「批量导入」导入，不要用「导入保险库」'); return; }
+      if (blob.format !== 1 || !blob.payload || !blob.wrappedKey) { err.show('不是有效的保险库文件（保险库文件是「导出保险库」导出的加密文件）'); return; }
       const unlocked = useRecovery.checked
         ? await unlockWithRecoveryKey(blob, password.value)
         : await unlockWithPassword(blob, password.value);
