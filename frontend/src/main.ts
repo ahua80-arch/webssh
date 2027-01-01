@@ -1324,7 +1324,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
       try {
         const registered = await registerDirectPasskey(p.name || undefined, p.id);
         if (!registered.prfEnabled) {
-          toast(PRF_UNSUPPORTED_MESSAGE, 'error');
+          toast('当前保管方不支持 PRF 直接登录，这把 Passkey 仍可作二验', 'error');
           refresh();
           return;
         }
@@ -1356,7 +1356,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
       const registered = await registerDirectPasskey(name || undefined);
       toast(registered.prfEnabled
         ? 'Passkey 已添加，可直接登录'
-        : PRF_UNSUPPORTED_MESSAGE, registered.prfEnabled ? 'success' : 'error');
+        : PRF_UNSUPPORTED_MESSAGE, 'success');
       refresh();
     } catch (e) {
       toast(`添加失败：${errText(e, '已取消或不受支持')}`, 'error');

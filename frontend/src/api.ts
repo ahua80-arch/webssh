@@ -148,8 +148,8 @@ export class PrfUnsupportedError extends Error {
 }
 
 export const PRF_UNSUPPORTED_MESSAGE =
-  '当前 Passkey 保管方不支持 PRF 直接登录，已保存为二验 Passkey' +
-  '（主密码 + Passkey 登录）。直接登录需换支持 PRF 的钥匙串/密码管理器。';
+  'Passkey 已保存，可作二验（主密码 + Passkey 登录）。' +
+  '当前保管方不支持 PRF，直接登录需换支持 PRF 的钥匙串/密码管理器。';
 
 export interface RegisteredPasskey {
   credentialId: string;
