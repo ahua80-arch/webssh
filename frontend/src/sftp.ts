@@ -237,9 +237,7 @@ export class SftpPanel {
     const tbody = el('tbody');
     const table = el('table', { class: 'sftp-table' },
       el('thead', {}, el('tr', {},
-        el('th', {}, '名称'), el('th', { class: 'col-size' }, '大小'),
-        el('th', { class: 'col-time' }, '修改时间'), el('th', { class: 'col-perm' }, '权限'),
-        el('th', { class: 'col-ops' }, '操作'))),
+        el('th', {}, '名称'), el('th', { class: 'col-ops' }, '操作'))),
       tbody);
     const status = el('div', { class: 'sftp-status' }, '未连接');
     const progressBar = el('div', { class: 'progress-bar' });
@@ -355,8 +353,12 @@ export class SftpPanel {
   private renderList(): void {
     const rows = this.entries.map((entry) => {
       const icon = entry.kind === 'directory' ? '📁' : entry.kind === 'symlink' ? '🔗' : '📄';
-      const nameCell = el('td', { class: 'col-name' },
-        el('span', { class: 'file-icon' }, icon), el('span', {}, entry.name));
+      const meta = [entry.kind === 'directory' ? '' : fmtBytes(entry.size),
+        fmtTime(entry.mtime), permString(entry.permissions, entry.kind)].filter(Boolean).join(' · ');
+      const nameCell = el('td', { class: 'col-name', title: entry.name },
+        el('div', { class: 'file-name' },
+          el('span', { class: 'file-icon' }, icon), el('span', { class: 'file-name-text' }, entry.name)),
+        el('div', { class: 'file-meta' }, meta));
       const ops = el('td', { class: 'col-ops' });
       if (entry.kind === 'file') {
         ops.append(
@@ -368,13 +370,7 @@ export class SftpPanel {
         btn('重命名', 'btn btn-ghost btn-small', (e) => { e.stopPropagation(); void this.renameEntry(entry); }),
         btn('删除', 'btn btn-ghost btn-small danger', (e) => { e.stopPropagation(); void this.deleteEntry(entry); }),
       );
-      const row = el('tr', { class: entry.kind === 'directory' ? 'is-dir' : '' },
-        nameCell,
-        el('td', { class: 'col-size' }, entry.kind === 'directory' ? '-' : fmtBytes(entry.size)),
-        el('td', { class: 'col-time' }, fmtTime(entry.mtime)),
-        el('td', { class: 'col-perm mono' }, permString(entry.permissions, entry.kind)),
-        ops,
-      );
+      const row = el('tr', { class: entry.kind === 'directory' ? 'is-dir' : '' }, nameCell, ops);
       // Single click on the name: pointer cursor means click, not dblclick.
       nameCell.addEventListener('click', () => {
         if (entry.kind === 'directory') void this.navigate(joinPath(this.cwd, entry.name));
@@ -384,7 +380,7 @@ export class SftpPanel {
       return row;
     });
     if (!rows.length) {
-      rows.push(el('tr', {}, el('td', { colspan: '5', class: 'empty-cell' }, this.client ? '空目录' : '连接主机后可用')));
+      rows.push(el('tr', {}, el('td', { colspan: '2', class: 'empty-cell' }, this.client ? '空目录' : '连接主机后可用')));
     }
     this.els.tbody.replaceChildren(...rows);
   }

@@ -211,7 +211,10 @@ textarea.key-area { resize: vertical; font-size: 12px; }
 .sftp-table tr.is-dir .col-name { color: var(--dir); }
 .sftp-table tbody tr:hover { background: var(--bg3); }
 .file-icon { margin-right: 6px; }
-.col-size, .col-time, .col-perm { color: var(--muted); white-space: nowrap; }
+.file-name { display: flex; align-items: center; min-width: 0; }
+.file-name-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.file-meta { color: var(--muted); font-size: 12px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sftp-table .col-name { max-width: 0; width: 100%; }
 .col-ops { white-space: nowrap; text-align: right; }
 .empty-cell { text-align: center; color: var(--muted); padding: 24px !important; }
 .sftp-hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
@@ -269,7 +272,6 @@ textarea.key-area { resize: vertical; font-size: 12px; }
   .sftp-wrap { position: absolute; inset: 0; width: auto; max-width: none; z-index: 6; }
   .term-and-sftp { position: relative; }
   .form-grid { grid-template-columns: 1fr; }
-  .col-perm, .col-time { display: none; }
   .codes-grid { grid-template-columns: 1fr; }
   .lock-card { padding: 24px 18px; }
 }
