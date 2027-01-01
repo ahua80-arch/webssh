@@ -43,7 +43,7 @@
   "cloudflare": {
     "bindings": {
       "AUTH_SECRET": {
-        "description": "加密 TOTP 密钥的机密，部署页面会自动生成一个值，保持默认即可，不要更换（换了 TOTP 登录会失败）。"
+        "description": "加密 TOTP 密钥的机密。填一段长随机字符串（可用密码管理器生成，或 `openssl rand -base64 32`），之后不要更换（换了 TOTP 登录会失败）。"
       }
     }
   }
