@@ -722,9 +722,11 @@ function renderSetup(): void {
     if (!created) {
       content.append(el('p', { class: 'modal-text' }, '正在生成保险库…'));
       created = await createVault(masterPassword, { hosts: [], settings: { ...DEFAULT_SETTINGS } });
-      recoveryCodes = generateRecoveryCodes(8);
       content.replaceChildren();
     }
+    // Codes live only in memory; if an earlier step reset them, generate a
+    // fresh set here so the finish step never submits an empty list.
+    if (recoveryCodes.length === 0) recoveryCodes = generateRecoveryCodes(8);
     const saved = el('input', { type: 'checkbox' });
     const next = btn('下一步', 'btn btn-primary', () => {
       if (!saved.checked) { err.show('请先确认已保存恢复码与恢复密钥'); return; }
@@ -742,6 +744,7 @@ function renderSetup(): void {
     const code = textInput({ inputmode: 'numeric', placeholder: '6 位验证码', maxlength: '6', value: totpCode });
     const finish = btn('完成初始化', 'btn btn-primary btn-block', async () => {
       if (!created) return;
+      if (recoveryCodes.length === 0) { showStep(4); return; }
       err.clear();
       finish.disabled = true;
       try {
