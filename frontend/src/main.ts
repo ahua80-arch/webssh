@@ -905,6 +905,9 @@ function updateTermStatus(s: TermState, message?: string): void {
   };
   termStatusEl.textContent = labels[s];
   termStatusEl.className = `term-status term-${s}`;
+  // Tab title carries the host name so multiple tabs are distinguishable.
+  document.title = alias && (s === 'connecting' || s === 'fingerprint' || s === 'ready')
+    ? `${alias} - WebSSH` : 'WebSSH';
 }
 
 function fingerprintDialog(info: { fingerprint: string; hostKeyType: string; known: boolean; mismatch: boolean }): Promise<boolean> {
