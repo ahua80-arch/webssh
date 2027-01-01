@@ -42,22 +42,42 @@ export interface VaultData {
   settings: { idleLockMinutes: number; autoConnectFromLink: boolean };
 }
 
+// ---------- Passkey direct login (WebAuthn PRF) ----------
+// A passkey registered with the PRF extension can unlock the vault on its
+// own: the authenticator derives a secret from a per-credential salt, the
+// browser HKDF-derives a KEK from that PRF output and AES-256-GCM-wraps
+// the vault key. The server only stores the salt (not a secret) and the
+// wrapped key; it can never unwrap it. Passkeys registered before PRF
+// support have no wrapped copy and cannot log in until re-registered
+// ("启用直接登录" in settings).
+export interface PrfWrappedKey {
+  salt: string; // base64, PRF eval input (not secret)
+  iv: string; // base64
+  data: string; // base64, AES-256-GCM(HKDF(PRF output), vault key)
+}
+
 // ---------- Auth API ----------
+// Login has exactly two paths:
+//   1. Passkey direct login (PRF): assertion unlocks the vault, no master
+//      password / TOTP.
+//   2. Master password (or recovery key) + TOTP; when TOTP is disabled a
+//      one-time recovery code replaces the TOTP code.
 // GET  /api/auth/status -> AuthStatus
 // POST /api/setup/start {setupToken?} -> {setupId, totpSecret, otpauthUrl}
 // POST /api/setup/passkey/options {setupId} -> {publicKey: PublicKeyCredentialCreationOptionsJSON}
-// POST /api/setup/passkey/verify {setupId, credential} -> {ok:true}
-// POST /api/setup/finish {setupId, totpCode, vault: VaultBlob, recoveryCodeHashes: string[]} -> {ok:true} + session cookie
+// POST /api/setup/passkey/verify {setupId, credential} -> {ok:true}  (PRF required)
+// POST /api/setup/finish {setupId, totpCode, vault: VaultBlob, recoveryCodeHashes: string[],
+//                         prfWraps?: {credentialId: string, prf: PrfWrappedKey}[]} -> {ok:true} + session cookie
 // POST /api/auth/totp {code} -> {ok:true} + cookie
 // POST /api/auth/recovery {code} -> {ok:true} + cookie
-// POST /api/auth/passkey/options {} -> {publicKey: PublicKeyCredentialRequestOptionsJSON}
-// POST /api/auth/passkey/verify {credential} -> {ok:true} + cookie
+// POST /api/auth/passkey/options {} -> {publicKey: ...}  (only PRF passkeys, evalByCredential salts)
+// POST /api/auth/passkey/verify {credential} -> {ok:true, prfWrappedKey: PrfWrappedKey} + cookie
 // POST /api/auth/logout -> {ok:true}
 // GET  /api/vault -> {version:number, blob:VaultBlob}
 // PUT  /api/vault {version:number, blob:VaultBlob} -> {version:number} | 409 {error:'version_conflict', version}
 // Settings (auth required):
 // GET  /api/settings -> SettingsInfo
-// POST /api/settings/passkey/options {} / POST /api/settings/passkey/verify {credential, name?}
+// POST /api/settings/passkey/options {replaceId?} / POST /api/settings/passkey/verify {credential, name?, prf: PrfWrappedKey}
 // POST /api/settings/passkey/delete {id}
 // POST /api/settings/totp/reset/start {} -> {totpSecret, otpauthUrl}
 // POST /api/settings/totp/reset/finish {code}
@@ -69,12 +89,14 @@ export interface AuthStatus {
   authenticated: boolean;
   totpEnabled: boolean;
   passkeyCount: number;
+  /** Passkeys with a PRF wrapped vault key, i.e. able to log in directly. */
+  passkeyDirectCount: number;
   setupTokenRequired: boolean;
   authSecretConfigured: boolean;
 }
 export interface SettingsInfo {
   totpEnabled: boolean;
-  passkeys: { id: string; name: string; createdAt: number; lastUsedAt: number }[];
+  passkeys: { id: string; name: string; createdAt: number; lastUsedAt: number; directLogin: boolean }[];
   recoveryCodesRemaining: number;
   authSecretConfigured: boolean;
 }

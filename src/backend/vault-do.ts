@@ -15,6 +15,7 @@ import type {
   AuditEvent,
   AuthStatus,
   Env,
+  PrfWrappedKey,
   SettingsInfo,
   VaultBlob,
 } from '../shared/protocol.ts';
@@ -96,6 +97,9 @@ interface PasskeyRow extends Record<string, SqlValue> {
   transports: string | null;
   created_at: number;
   last_used_at: number;
+  // PRF direct-login material (added after v1; NULL on legacy passkeys).
+  prf_salt: string | null;
+  prf_wrapped_key: string | null;
 }
 
 interface SetupRow extends Record<string, SqlValue> {
@@ -112,6 +116,7 @@ interface PendingPasskey {
   publicKey: StoredPublicKey;
   signCount: number;
   transports: string[];
+  prf?: PrfWrappedKey;
 }
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -211,6 +216,19 @@ export class VaultDO {
        )`,
     ];
     for (const statement of statements) this.sql.exec(statement);
+    // Additive migration for deployments created before PRF direct login:
+    // legacy passkey rows keep NULL prf columns and stay listed until the
+    // owner re-registers them from settings. Nothing is rewritten.
+    const columns = this.sql
+      .exec<{ name: string }>('PRAGMA table_info(passkeys)')
+      .toArray()
+      .map((row) => row.name);
+    if (!columns.includes('prf_salt')) {
+      this.sql.exec('ALTER TABLE passkeys ADD COLUMN prf_salt TEXT');
+    }
+    if (!columns.includes('prf_wrapped_key')) {
+      this.sql.exec('ALTER TABLE passkeys ADD COLUMN prf_wrapped_key TEXT');
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -602,6 +620,38 @@ export class VaultDO {
     return normalized;
   }
 
+  /** Validate a client-supplied PRF wrapped vault key (opaque to server). */
+  private validatePrfWrappedKey(value: unknown): PrfWrappedKey {
+    const bad = () => new HttpError(400, 'invalid_prf_wrap', 'Passkey 直接登录数据格式不正确');
+    const record = asRecord(value);
+    if (!record) throw bad();
+    const field = (name: string, min: number, max: number): string => {
+      const v = record[name];
+      if (!isValidBase64(v)) throw bad();
+      const len = base64ToBytes(v).length;
+      if (len < min || len > max) throw bad();
+      return v;
+    };
+    return {
+      salt: field('salt', 16, 64),
+      iv: field('iv', 8, 32),
+      // 32-byte vault key + 16-byte GCM tag = 48 bytes.
+      data: field('data', 32, 128),
+    };
+  }
+
+  /** True when the registration response reports the PRF extension enabled. */
+  private prfEnabledOf(credential: unknown): boolean {
+    const record = asRecord(credential);
+    const results = record ? asRecord(record.clientExtensionResults) : null;
+    const prf = results ? asRecord(results.prf) : null;
+    return prf?.enabled === true;
+  }
+
+  private directPasskeys(): PasskeyRow[] {
+    return this.passkeys().filter((p) => p.prf_salt !== null && p.prf_wrapped_key !== null);
+  }
+
   // ---------- WebAuthn helpers ----------
 
   private userHandle(): { bytes: Uint8Array; base64url: string } {
@@ -680,11 +730,16 @@ export class VaultDO {
         ],
         timeout: CHALLENGE_TTL_MS,
         attestation: 'none',
+        // No authenticatorAttachment restriction: synced passkeys held by
+        // keychain / password-manager providers must be allowed, not only
+        // platform authenticators. Whether such a provider supports PRF
+        // is checked at registration time (prf.enabled).
         authenticatorSelection: {
           residentKey: 'preferred',
           userVerification: 'required',
         },
         excludeCredentials: excludeCredentialIds.map((id) => ({ type: 'public-key', id })),
+        extensions: { prf: {} },
       },
     };
   }
@@ -721,6 +776,7 @@ export class VaultDO {
       authenticated: await this.sessionFromRequest(request),
       totpEnabled: account !== null && account.totp_enabled === 1,
       passkeyCount: this.passkeys().length,
+      passkeyDirectCount: this.directPasskeys().length,
       setupTokenRequired:
         typeof this.env.SETUP_TOKEN === 'string' && this.env.SETUP_TOKEN.length > 0,
       authSecretConfigured: this.authSecretConfigured(),
@@ -828,6 +884,13 @@ export class VaultDO {
       if (!this.consumeChallenge(challenge, 'setup-passkey', setup.setup_id_hash)) {
         throw new Error('challenge not recognized');
       }
+      if (!this.prfEnabledOf(body.credential)) {
+        return errorResponse(
+          400,
+          'prf_unsupported',
+          '当前 Passkey 保管方不支持 PRF 直接登录，可换用支持 PRF 的钥匙串/密码管理器，或使用主密码 + TOTP',
+        );
+      }
       const result = await verifyAttestation({
         credential: body.credential,
         expectedChallenge: challenge,
@@ -884,6 +947,24 @@ export class VaultDO {
     const pending: PendingPasskey[] = setup.pending_passkey
       ? (JSON.parse(setup.pending_passkey) as PendingPasskey[])
       : [];
+    // PRF wrapped vault keys arrive at finish time: the vault key only
+    // exists once the wizard has created the vault, after the passkey
+    // step. A pending passkey without a wrap is stored as legacy and can
+    // be enabled later from settings.
+    if (body.prfWraps !== undefined) {
+      if (!Array.isArray(body.prfWraps) || body.prfWraps.length > 20) {
+        throw new HttpError(400, 'invalid_prf_wrap', 'Passkey 直接登录数据格式不正确');
+      }
+      for (const entry of body.prfWraps) {
+        const record = asRecord(entry);
+        if (!record || typeof record.credentialId !== 'string') {
+          throw new HttpError(400, 'invalid_prf_wrap', 'Passkey 直接登录数据格式不正确');
+        }
+        const wrap = this.validatePrfWrappedKey(record.prf);
+        const target = pending.find((p) => p.credentialId === record.credentialId);
+        if (target) target.prf = wrap;
+      }
+    }
     const now = Date.now();
     this.transact(() => {
       this.sql.exec(
@@ -896,14 +977,16 @@ export class VaultDO {
       );
       for (const passkey of pending) {
         this.sql.exec(
-          `INSERT INTO passkeys (id, name, credential_id, public_key, sign_count, transports, created_at, last_used_at)
-           VALUES (?, 'Passkey', ?, ?, ?, ?, ?, 0)`,
+          `INSERT INTO passkeys (id, name, credential_id, public_key, sign_count, transports, created_at, last_used_at, prf_salt, prf_wrapped_key)
+           VALUES (?, 'Passkey', ?, ?, ?, ?, ?, 0, ?, ?)`,
           crypto.randomUUID(),
           passkey.credentialId,
           JSON.stringify(passkey.publicKey),
           passkey.signCount,
           JSON.stringify(passkey.transports),
           now,
+          passkey.prf ? passkey.prf.salt : null,
+          passkey.prf ? JSON.stringify({ iv: passkey.prf.iv, data: passkey.prf.data }) : null,
         );
       }
       for (const hash of recoveryHashes) {
@@ -945,7 +1028,7 @@ export class VaultDO {
     }
     this.sql.exec('UPDATE account SET last_totp_counter = ? WHERE id = 1', matchedCounter);
     this.clearFailures(attemptKey);
-    this.audit('login_totp', ip);
+    this.audit('login_totp', ip, 'master_password_totp');
     const cookie = await this.createSession(ip);
     return jsonResponse({ ok: true }, 200, { 'Set-Cookie': cookie });
   }
@@ -991,7 +1074,7 @@ export class VaultDO {
       return errorResponse(401, 'invalid_credentials', GENERIC_LOGIN_ERROR);
     }
     this.clearFailures(attemptKey);
-    this.audit('login_recovery', ip);
+    this.audit('login_recovery', ip, 'recovery_code');
     const cookie = await this.createSession(ip);
     return jsonResponse({ ok: true }, 200, { 'Set-Cookie': cookie });
   }
@@ -999,7 +1082,11 @@ export class VaultDO {
   private async loginPasskeyOptions(request: Request): Promise<Response> {
     await this.readJsonBody(request);
     const challenge = this.createChallenge('login-passkey');
-    const allowCredentials = this.passkeys().map((passkey) => {
+    // Only PRF passkeys can log in directly; legacy passkeys are not
+    // offered (there is no passkey-as-second-factor path any more).
+    // Salts are not secret, so they can ride along in evalByCredential.
+    const direct = this.directPasskeys();
+    const allowCredentials = direct.map((passkey) => {
       const entry: Record<string, unknown> = {
         type: 'public-key',
         id: passkey.credential_id,
@@ -1008,6 +1095,12 @@ export class VaultDO {
       if (transports.length > 0) entry.transports = transports;
       return entry;
     });
+    const evalByCredential: Record<string, { first: string }> = {};
+    for (const passkey of direct) {
+      evalByCredential[passkey.credential_id] = {
+        first: bytesToBase64Url(base64ToBytes(passkey.prf_salt as string)),
+      };
+    }
     return jsonResponse({
       publicKey: {
         challenge,
@@ -1015,6 +1108,7 @@ export class VaultDO {
         allowCredentials,
         userVerification: 'required',
         timeout: CHALLENGE_TTL_MS,
+        extensions: { prf: { evalByCredential } },
       },
     });
   }
@@ -1036,6 +1130,9 @@ export class VaultDO {
         .toArray();
       if (rows.length === 0) throw new Error('unknown credential');
       const passkey = rows[0];
+      if (!passkey.prf_salt || !passkey.prf_wrapped_key) {
+        throw new Error('passkey has no PRF direct login');
+      }
       const result = await verifyAssertion({
         credential: body.credential,
         publicKey: JSON.parse(passkey.public_key) as StoredPublicKey,
@@ -1053,9 +1150,15 @@ export class VaultDO {
         passkey.id,
       );
       this.clearFailures(attemptKey);
-      this.audit('login_passkey', ip, passkey.id);
+      this.audit('login_passkey', ip, `prf ${passkey.id}`);
       const cookie = await this.createSession(ip);
-      return jsonResponse({ ok: true }, 200, { 'Set-Cookie': cookie });
+      const wrapped = JSON.parse(passkey.prf_wrapped_key) as { iv: string; data: string };
+      const prfWrappedKey: PrfWrappedKey = {
+        salt: passkey.prf_salt,
+        iv: wrapped.iv,
+        data: wrapped.data,
+      };
+      return jsonResponse({ ok: true, prfWrappedKey }, 200, { 'Set-Cookie': cookie });
     } catch {
       this.noteFailure(attemptKey);
       this.audit('login_failed', ip, 'passkey');
@@ -1141,6 +1244,7 @@ export class VaultDO {
         name: passkey.name,
         createdAt: passkey.created_at,
         lastUsedAt: passkey.last_used_at,
+        directLogin: passkey.prf_salt !== null && passkey.prf_wrapped_key !== null,
       })),
       recoveryCodesRemaining: remaining,
       authSecretConfigured: this.authSecretConfigured(),
@@ -1150,13 +1254,19 @@ export class VaultDO {
 
   private async settingsPasskeyOptions(request: Request): Promise<Response> {
     if (!(await this.sessionFromRequest(request))) return this.unauthorized();
-    await this.readJsonBody(request);
+    const body = await this.readJsonBody(request);
     const challenge = this.createChallenge('settings-passkey');
+    // Migration ("启用直接登录") re-registers on the same authenticator
+    // that still holds the legacy credential; excluding it would make
+    // create() fail with InvalidStateError, so it is left out.
+    const replaceId = typeof body.replaceId === 'string' ? body.replaceId : null;
     return jsonResponse(
       this.creationOptions(
         request,
         challenge,
-        this.passkeys().map((p) => p.credential_id),
+        this.passkeys()
+          .filter((p) => p.id !== replaceId)
+          .map((p) => p.credential_id),
       ),
     );
   }
@@ -1170,6 +1280,14 @@ export class VaultDO {
       if (!this.consumeChallenge(challenge, 'settings-passkey')) {
         throw new Error('challenge not recognized');
       }
+      if (!this.prfEnabledOf(body.credential)) {
+        return errorResponse(
+          400,
+          'prf_unsupported',
+          '当前 Passkey 保管方不支持 PRF 直接登录，可换用支持 PRF 的钥匙串/密码管理器，或使用主密码 + TOTP',
+        );
+      }
+      const prf = this.validatePrfWrappedKey(body.prf);
       const result = await verifyAttestation({
         credential: body.credential,
         expectedChallenge: challenge,
@@ -1191,8 +1309,8 @@ export class VaultDO {
           : 'Passkey';
       const id = crypto.randomUUID();
       this.sql.exec(
-        `INSERT INTO passkeys (id, name, credential_id, public_key, sign_count, transports, created_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+        `INSERT INTO passkeys (id, name, credential_id, public_key, sign_count, transports, created_at, last_used_at, prf_salt, prf_wrapped_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
         id,
         name,
         result.credentialId,
@@ -1200,10 +1318,13 @@ export class VaultDO {
         result.signCount,
         JSON.stringify(this.transportsOf(body.credential)),
         Date.now(),
+        prf.salt,
+        JSON.stringify({ iv: prf.iv, data: prf.data }),
       );
       this.audit('passkey_add', ip, id);
       return jsonResponse({ ok: true, id });
-    } catch {
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
       return errorResponse(400, 'passkey_verification_failed', GENERIC_LOGIN_ERROR);
     }
   }
@@ -1219,11 +1340,17 @@ export class VaultDO {
     const all = this.passkeys();
     const target = all.find((p) => p.id === body.id);
     if (!target) return errorResponse(404, 'passkey_not_found', 'Passkey 不存在');
-    if (all.length - 1 === 0 && account && account.totp_enabled !== 1) {
+    const targetDirect = target.prf_salt !== null && target.prf_wrapped_key !== null;
+    if (
+      targetDirect &&
+      this.directPasskeys().length - 1 === 0 &&
+      account &&
+      account.totp_enabled !== 1
+    ) {
       return errorResponse(
         409,
         'last_authenticator',
-        'TOTP 已禁用，不能删除最后一个 Passkey',
+        'TOTP 已禁用，不能删除最后一个可直接登录的 Passkey',
       );
     }
     this.sql.exec('DELETE FROM passkeys WHERE id = ?', target.id);
@@ -1284,11 +1411,11 @@ export class VaultDO {
     const remaining = this.sql
       .exec<{ n: number }>('SELECT COUNT(*) AS n FROM recovery_codes WHERE used_at IS NULL')
       .toArray()[0].n;
-    if (this.passkeys().length < 1 || remaining < 1) {
+    if (this.directPasskeys().length < 1 || remaining < 1) {
       return errorResponse(
         409,
         'cannot_disable_totp',
-        '禁用 TOTP 需要至少一个 Passkey 和未用完的恢复码',
+        '禁用 TOTP 需要至少一个已启用直接登录的 Passkey 和未用完的恢复码',
       );
     }
     this.sql.exec(

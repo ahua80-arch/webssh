@@ -548,7 +548,10 @@ test('session cookie attributes and parsing', () => {
   assert.ok(cookie.includes('Secure'));
   assert.ok(cookie.includes('SameSite=Strict'));
   assert.ok(cookie.includes('Path=/'));
-  assert.ok(cookie.includes('Max-Age=43200'));
+  // Browser-session cookie: closing the browser must log out, so the
+  // cookie carries no Max-Age/Expires (server record TTL is the cap).
+  assert.ok(!/max-age/i.test(cookie));
+  assert.ok(!/expires/i.test(cookie));
   assert.ok(buildClearSessionCookie().includes('Max-Age=0'));
 
   assert.equal(

@@ -5,6 +5,11 @@
 import { bytesToBase64Url, randomBytes, sha256Hex } from './util.ts';
 
 export const SESSION_COOKIE_NAME = 'webssh_session';
+/** Server-side session record lifetime cap. The cookie itself is a
+ *  browser-session cookie (no Max-Age/Expires), so closing the browser
+ *  drops it and the next visit must log in again; this TTL only bounds
+ *  how long a session record can live if the browser stays open (or a
+ *  browser "restore previous session" feature resurrects the cookie). */
 export const SESSION_TTL_SECONDS = 12 * 60 * 60; // 43200
 
 export function newSessionToken(): string {
@@ -16,10 +21,9 @@ export async function sessionTokenHash(token: string): Promise<string> {
 }
 
 export function buildSessionCookie(token: string): string {
-  return (
-    `${SESSION_COOKIE_NAME}=${token}; HttpOnly; Secure; SameSite=Strict; ` +
-    `Path=/; Max-Age=${SESSION_TTL_SECONDS}`
-  );
+  // Deliberately no Max-Age/Expires: a browser-session cookie, gone when
+  // the browser closes. Same-browser tabs still share it.
+  return `${SESSION_COOKIE_NAME}=${token}; HttpOnly; Secure; SameSite=Strict; Path=/`;
 }
 
 export function buildClearSessionCookie(): string {

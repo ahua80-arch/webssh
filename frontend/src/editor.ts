@@ -2,7 +2,7 @@
 
 import { basicSetup } from 'codemirror';
 import { EditorView, keymap } from '@codemirror/view';
-import { EditorState, type Extension } from '@codemirror/state';
+import { Compartment, EditorState, type Extension } from '@codemirror/state';
 import { oneDark } from '@codemirror/theme-one-dark';
 import { StreamLanguage } from '@codemirror/language';
 import { yaml } from '@codemirror/lang-yaml';
@@ -20,6 +20,22 @@ import { xml } from '@codemirror/legacy-modes/mode/xml';
 import { go } from '@codemirror/legacy-modes/mode/go';
 import { rust } from '@codemirror/legacy-modes/mode/rust';
 import { el, btn } from './dom';
+import { resolvedTheme, type ResolvedTheme } from './theme';
+
+// Light theme: CodeMirror's default (light) highlighting plus a plain
+// surface; dark uses oneDark. Swapped live through a compartment.
+const lightTheme = EditorView.theme({
+  '&': { backgroundColor: '#ffffff', color: '#1c2735' },
+  '.cm-gutters': { backgroundColor: '#f4f6fa', color: '#5b6b80', borderRight: '1px solid #d3dae4' },
+  '.cm-activeLine': { backgroundColor: '#eef1f6' },
+  '.cm-activeLineGutter': { backgroundColor: '#e2e8f0' },
+  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: '#bfdbfe' },
+  '.cm-cursor': { borderLeftColor: '#1c2735' },
+}, { dark: false });
+
+function themeExtension(theme: ResolvedTheme): Extension {
+  return theme === 'dark' ? oneDark : lightTheme;
+}
 
 function languageFor(path: string): Extension[] {
   const name = path.split('/').pop()?.toLowerCase() ?? '';
@@ -48,6 +64,7 @@ function languageFor(path: string): Extension[] {
 export interface EditorHandle {
   close(): void;
   isDirty(): boolean;
+  applyTheme(theme: ResolvedTheme): void;
 }
 
 export interface EditorOptions {
@@ -109,13 +126,14 @@ export function openEditor(parent: HTMLElement, opts: EditorOptions): EditorHand
     opts.onClose();
   }
 
+  const themeCompartment = new Compartment();
   const view = new EditorView({
     parent: body,
     state: EditorState.create({
       doc: opts.content,
       extensions: [
         basicSetup,
-        oneDark,
+        themeCompartment.of(themeExtension(resolvedTheme())),
         ...languageFor(opts.path),
         EditorView.lineWrapping,
         keymap.of([{
@@ -139,5 +157,11 @@ export function openEditor(parent: HTMLElement, opts: EditorOptions): EditorHand
   });
   view.focus();
 
-  return { close, isDirty: () => dirty };
+  return {
+    close,
+    isDirty: () => dirty,
+    applyTheme: (theme) => {
+      if (!closed) view.dispatch({ effects: themeCompartment.reconfigure(themeExtension(theme)) });
+    },
+  };
 }

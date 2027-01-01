@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Self-hosted WebSSH on Cloudflare Workers with an encrypted vault and two-factor unlock",
+  "description": "Self-hosted WebSSH on Cloudflare Workers with an encrypted vault, passkey direct login and master password + TOTP",
   "scripts": {
     "dev": "wrangler dev",
     "dev:web": "vite --config vite.config.ts",
@@ -11,7 +11,8 @@
     "typecheck": "tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.frontend.json --noEmit",
     "test": "node --test --experimental-strip-types tests/*.test.ts",
     "check": "npm run typecheck && npm run test && npm run build:web && wrangler deploy --dry-run --outdir .wrangler/build",
-    "deploy": "npm run build:web && wrangler deploy"
+    "deploy": "npm run build:web && wrangler deploy",
+    "build": "npm run build:web"
   },
   "dependencies": {
     "@codemirror/lang-javascript": "^6.2.4",
@@ -36,5 +37,17 @@
     "vite": "^7.0.6",
     "wrangler": "^4.114.0"
   },
-  "engines": { "node": ">=22.12.0" }
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "AUTH_SECRET": {
+        "description": "长随机字符串，用于加密 TOTP 密钥。首次部署时设置，之后不要更换（换了 TOTP 登录会失败）。可用 `openssl rand -base64 32` 生成。"
+      },
+      "SETUP_TOKEN": {
+        "description": "首次初始化口令，防止部署后被他人抢先初始化。初始化完成后可删除。可用 `openssl rand -base64 24` 生成。"
+      }
+    }
+  }
 }

@@ -3,7 +3,7 @@
 // the vault key AES-256-GCM-encrypts the VaultData JSON. A second wrapped copy
 // is keyed by the recovery key. Nothing plaintext is ever persisted.
 
-import type { VaultBlob, VaultData } from '../../src/shared/protocol';
+import type { PrfWrappedKey, VaultBlob, VaultData } from '../../src/shared/protocol';
 
 export const PBKDF2_ITERATIONS = 600_000;
 
@@ -165,6 +165,79 @@ export async function unlockWithPassword(blob: VaultBlob, masterPassword: string
 export async function unlockWithRecoveryKey(blob: VaultBlob, recoveryKeyInput: string) {
   const kek = await deriveKek(normalizeCode(recoveryKeyInput), b64decode(blob.recoveryKdfSalt), PBKDF2_ITERATIONS);
   return unwrapAndDecrypt(blob, kek, blob.recoveryWrappedKey);
+}
+
+// ---------- Passkey PRF direct unlock ----------
+// The authenticator's PRF output (derived inside the authenticator from a
+// per-credential salt, released only to this origin after user
+// verification) is HKDF-expanded into a KEK that wraps the vault key.
+// The wrapped copy is bound to the credential id as GCM additional data,
+// so a wrapped key cannot be transplanted onto another credential.
+
+export function newPrfSalt(): Uint8Array {
+  return randomBytes(32);
+}
+
+async function derivePrfKek(prfOutput: Uint8Array): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey('raw', prfOutput as BufferSource, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: enc.encode('webssh-prf-v1') as BufferSource,
+      info: enc.encode('vault-key-wrap') as BufferSource,
+    },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+function prfAad(credentialId: string): Uint8Array {
+  return enc.encode(`webssh-prf-wrap-v1:${credentialId}`);
+}
+
+export async function wrapVaultKeyWithPrf(
+  prfOutput: Uint8Array,
+  salt: Uint8Array,
+  credentialId: string,
+  vaultKeyRaw: Uint8Array,
+): Promise<PrfWrappedKey> {
+  const kek = await derivePrfKek(prfOutput);
+  const iv = randomBytes(12);
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource, additionalData: prfAad(credentialId) as BufferSource },
+    kek,
+    vaultKeyRaw as BufferSource,
+  );
+  return { salt: b64encode(salt), iv: b64encode(iv), data: b64encode(new Uint8Array(ct)) };
+}
+
+/** Throws VaultDecryptError when the PRF output / credential does not match. */
+export async function unwrapVaultKeyWithPrf(
+  prfOutput: Uint8Array,
+  credentialId: string,
+  wrapped: PrfWrappedKey,
+): Promise<Uint8Array> {
+  const kek = await derivePrfKek(prfOutput);
+  let raw: Uint8Array;
+  try {
+    const pt = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: b64decode(wrapped.iv) as BufferSource,
+        additionalData: prfAad(credentialId) as BufferSource,
+      },
+      kek,
+      b64decode(wrapped.data) as BufferSource,
+    );
+    raw = new Uint8Array(pt);
+  } catch {
+    throw new VaultDecryptError();
+  }
+  if (raw.length !== 32) throw new VaultDecryptError();
+  return raw;
 }
 
 /** Verify a master password against a blob without needing the payload. */

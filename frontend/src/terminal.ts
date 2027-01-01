@@ -6,6 +6,23 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import '@xterm/xterm/css/xterm.css';
 import type { ConnectMessage, VaultHost } from '../../src/shared/protocol';
 import { api, errText } from './api';
+import { resolvedTheme, type ResolvedTheme } from './theme';
+
+const TERM_THEMES: Record<ResolvedTheme, Record<string, string>> = {
+  dark: {
+    background: '#0b0e14', foreground: '#d6deeb', cursor: '#7ee787',
+    selectionBackground: '#264f78', black: '#1c2433', brightBlack: '#5b6b82',
+  },
+  light: {
+    background: '#ffffff', foreground: '#1c2735', cursor: '#047857',
+    selectionBackground: '#bfdbfe', black: '#334155', brightBlack: '#64748b',
+    red: '#dc2626', green: '#047857', yellow: '#b45309', blue: '#1d4ed8',
+    magenta: '#7c3aed', cyan: '#0e7490', white: '#e2e8f0',
+    brightRed: '#ef4444', brightGreen: '#059669', brightYellow: '#d97706',
+    brightBlue: '#2563eb', brightMagenta: '#8b5cf6', brightCyan: '#0891b2',
+    brightWhite: '#f8fafc',
+  },
+};
 
 export type TermState = 'idle' | 'connecting' | 'fingerprint' | 'ready' | 'closed' | 'error';
 
@@ -34,10 +51,7 @@ export class TerminalSession {
       fontSize: 14,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       scrollback: 5000,
-      theme: {
-        background: '#0b0e14', foreground: '#d6deeb', cursor: '#7ee787',
-        selectionBackground: '#264f78', black: '#1c2433', brightBlack: '#5b6b82',
-      },
+      theme: TERM_THEMES[resolvedTheme()],
     });
     this.term.loadAddon(this.fit);
     this.term.loadAddon(new WebLinksAddon());
@@ -62,6 +76,10 @@ export class TerminalSession {
   }
 
   fitNow(): void { this.safeFit(); this.term.focus(); }
+
+  applyTheme(theme: ResolvedTheme): void {
+    this.term.options.theme = TERM_THEMES[theme];
+  }
 
   private setState(s: TermState, message?: string): void {
     this.state = s;

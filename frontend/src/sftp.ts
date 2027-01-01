@@ -6,6 +6,7 @@ import type { SftpEntry } from '../../src/shared/protocol';
 import { MAX_TRANSFER_BYTES } from '../../src/shared/protocol';
 import { el, btn, fmtBytes, fmtTime, permString, downloadBlob } from './dom';
 import { openEditor, type EditorHandle } from './editor';
+import type { ResolvedTheme } from './theme';
 
 export class SftpError extends Error {
   code: string;
@@ -399,6 +400,10 @@ export class SftpPanel {
       return;
     }
     this.showEditor(path, data.content, data.mtime, data.size);
+  }
+
+  applyTheme(theme: ResolvedTheme): void {
+    this.editor?.applyTheme(theme);
   }
 
   private showEditor(path: string, content: string, mtime: number, size: number): void {

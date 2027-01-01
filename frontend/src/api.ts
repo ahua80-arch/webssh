@@ -1,5 +1,7 @@
 // HTTP API client + WebAuthn JSON conversion. Endpoints/fields per protocol.ts.
 
+import type { PrfWrappedKey } from '../../src/shared/protocol';
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -91,6 +93,26 @@ function prepareRequestOptions(json: Json): PublicKeyCredentialRequestOptions {
       ...c, id: b64urlToBuffer(String(c.id)),
     })) as PublicKeyCredentialDescriptor[];
   }
+  // PRF extension inputs arrive as base64url JSON; convert salts to buffers.
+  const extensions = json.extensions as Json | undefined;
+  const prf = extensions?.prf as Json | undefined;
+  if (prf) {
+    const converted: { eval?: { first: ArrayBuffer }; evalByCredential?: Record<string, { first: ArrayBuffer }> } = {};
+    const evalJson = prf.eval as Json | undefined;
+    if (evalJson && typeof evalJson.first === 'string') {
+      converted.eval = { first: b64urlToBuffer(evalJson.first) };
+    }
+    const byCred = prf.evalByCredential as Record<string, Json> | undefined;
+    if (byCred) {
+      converted.evalByCredential = {};
+      for (const [credId, values] of Object.entries(byCred)) {
+        if (values && typeof values.first === 'string') {
+          converted.evalByCredential[credId] = { first: b64urlToBuffer(values.first) };
+        }
+      }
+    }
+    opts.extensions = { ...(extensions ?? {}), prf: converted } as AuthenticationExtensionsClientInputs;
+  }
   return opts;
 }
 
@@ -118,16 +140,95 @@ export function passkeySupported(): boolean {
   return typeof window.PublicKeyCredential !== 'undefined' && !!navigator.credentials;
 }
 
-export async function registerPasskey(optionsPath: string, verifyPath: string, extra: Json = {}, name?: string): Promise<void> {
+/** The authenticator/browser cannot do PRF, so this passkey could never
+ *  unlock the vault directly. Registration is refused rather than storing
+ *  a credential that looks usable but is not. */
+export class PrfUnsupportedError extends Error {
+  constructor() { super('prf_unsupported'); this.name = 'PrfUnsupportedError'; }
+}
+
+export const PRF_UNSUPPORTED_MESSAGE =
+  '当前 Passkey 保管方不支持 PRF 直接登录（同步型密码管理器支持情况不一），' +
+  '可换用支持 PRF 的钥匙串/密码管理器重新注册，或使用主密码 + TOTP 登录。';
+
+export interface RegisteredPasskey {
+  credentialId: string;
+}
+
+/**
+ * Create a passkey (server options request the PRF extension) and verify
+ * it with the server. `extraVerify` may be a callback run after creation
+ * (it receives the credential id, e.g. to obtain the PRF output and wrap
+ * the vault key) whose result is merged into the verify body. Throws
+ * PrfUnsupportedError before contacting verify when the authenticator
+ * did not enable PRF, so no unusable credential is stored.
+ */
+export async function registerPasskey(
+  optionsPath: string,
+  verifyPath: string,
+  extra: Json = {},
+  name?: string,
+  extraVerify: Json | ((credentialId: string) => Promise<Json>) = {},
+): Promise<RegisteredPasskey> {
   const { publicKey } = await api<{ publicKey: Json }>(optionsPath, extra);
   const cred = (await navigator.credentials.create({ publicKey: prepareCreationOptions(publicKey) })) as PublicKeyCredential | null;
   if (!cred) throw new Error('passkey_cancelled');
-  await api(verifyPath, { ...extra, credential: serializeCredential(cred), ...(name ? { name } : {}) });
+  const prf = cred.getClientExtensionResults().prf;
+  if (!prf?.enabled) throw new PrfUnsupportedError();
+  const extraFields = typeof extraVerify === 'function' ? await extraVerify(cred.id) : extraVerify;
+  await api(verifyPath, {
+    ...extra, ...extraFields,
+    credential: serializeCredential(cred),
+    ...(name ? { name } : {}),
+  });
+  return { credentialId: cred.id };
 }
 
-export async function authenticatePasskey(): Promise<void> {
+/**
+ * Run an assertion against a just-registered credential purely to obtain
+ * its PRF output for wrapping the vault key. The challenge is local: the
+ * output is only released to this origin by the authenticator, and the
+ * server never sees it, so no server round-trip is needed here.
+ */
+export async function getPrfOutput(credentialId: string, salt: Uint8Array): Promise<Uint8Array> {
+  const cred = (await navigator.credentials.get({
+    publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      rpId: location.hostname,
+      allowCredentials: [{ type: 'public-key', id: b64urlToBuffer(credentialId) }],
+      userVerification: 'required',
+      timeout: 5 * 60 * 1000,
+      extensions: { prf: { eval: { first: salt as BufferSource } } },
+    },
+  })) as PublicKeyCredential | null;
+  if (!cred) throw new Error('passkey_cancelled');
+  const first = cred.getClientExtensionResults().prf?.results?.first;
+  if (!first) throw new PrfUnsupportedError();
+  return new Uint8Array(first as ArrayBuffer);
+}
+
+export interface PasskeyDirectLogin {
+  credentialId: string;
+  prfOutput: Uint8Array;
+  prfWrappedKey: PrfWrappedKey;
+}
+
+/**
+ * Passkey direct login: server options carry per-credential PRF salts
+ * (evalByCredential); the assertion both authenticates to the server and
+ * yields the PRF output that unwraps the vault key locally.
+ */
+export async function authenticatePasskeyDirect(): Promise<PasskeyDirectLogin> {
   const { publicKey } = await api<{ publicKey: Json }>('/api/auth/passkey/options', {});
   const cred = (await navigator.credentials.get({ publicKey: prepareRequestOptions(publicKey) })) as PublicKeyCredential | null;
   if (!cred) throw new Error('passkey_cancelled');
-  await api('/api/auth/passkey/verify', { credential: serializeCredential(cred) });
+  const first = cred.getClientExtensionResults().prf?.results?.first;
+  if (!first) throw new PrfUnsupportedError();
+  const r = await api<{ ok: true; prfWrappedKey: PrfWrappedKey }>(
+    '/api/auth/passkey/verify', { credential: serializeCredential(cred) });
+  return {
+    credentialId: cred.id,
+    prfOutput: new Uint8Array(first as ArrayBuffer),
+    prfWrappedKey: r.prfWrappedKey,
+  };
 }
