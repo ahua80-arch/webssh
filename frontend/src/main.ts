@@ -58,7 +58,6 @@ let sftpPanel: SftpPanel | null = null;
 let hostListEl: HTMLElement;
 let saveStatusEl: HTMLElement;
 let termStatusEl: HTMLElement;
-let detailBarEl: HTMLElement;
 let asideEl: HTMLElement;
 let sftpWrapEl: HTMLElement;
 let bannerEl: HTMLElement;
@@ -811,7 +810,6 @@ function buildMainView(): void {
   );
 
   termStatusEl = el('span', { class: 'term-status' }, '未连接');
-  detailBarEl = el('div', { class: 'detail-bar hidden' });
   bannerEl = el('div', { class: 'banner hidden' });
 
   const termContainer = el('div', { class: 'term-container' });
@@ -847,7 +845,7 @@ function buildMainView(): void {
 
   mainView.append(header, bannerEl,
     el('div', { class: 'app-body' }, asideEl,
-      el('section', { class: 'term-section' }, detailBarEl, termToolbar,
+      el('section', { class: 'term-section' }, termToolbar,
         el('div', { class: 'term-and-sftp' },
           el('div', { class: 'term-wrap' }, termContainer, editorHost),
           sftpWrapEl))));
@@ -926,7 +924,6 @@ async function connectHost(host: VaultHost): Promise<void> {
   state.selectedHostId = host.id;
   asideEl.classList.remove('open');
   renderHosts();
-  renderDetailBar();
   sftpPanel?.detach();
   // Immediate feedback before any await: a click must never look dead.
   if (termStatusEl) {
@@ -962,7 +959,6 @@ function enterMain(): void {
   lockView.classList.add('hidden');
   mainView.classList.remove('hidden');
   renderHosts();
-  renderDetailBar();
   bannerEl.classList.toggle('hidden', !state.recoveryUnlocked);
   if (state.recoveryUnlocked) {
     bannerEl.replaceChildren(
@@ -979,8 +975,7 @@ function enterMain(): void {
     if (host) {
       state.selectedHostId = host.id;
       renderHosts();
-      renderDetailBar();
-      if (state.data.settings.autoConnectFromLink) void connectHost(host);
+          if (state.data.settings.autoConnectFromLink) void connectHost(host);
     }
   }
 }
@@ -1045,26 +1040,11 @@ function hostCard(h: VaultHost): HTMLElement {
   card.addEventListener('click', () => {
     state.selectedHostId = h.id;
     renderHosts();
-    renderDetailBar();
-  });
+    });
   card.addEventListener('dblclick', () => void connectHost(h));
   return card;
 }
 
-function renderDetailBar(): void {
-  if (!detailBarEl) return;
-  const host = state.data?.hosts.find((h) => h.id === state.selectedHostId);
-  if (!host) { detailBarEl.classList.add('hidden'); return; }
-  detailBarEl.classList.remove('hidden');
-  detailBarEl.replaceChildren(
-    el('strong', {}, host.alias),
-    el('span', { class: 'mono muted' }, `${host.username}@${host.host}:${host.port}`),
-    host.note ? el('span', { class: 'muted' }, host.note) : el('span'),
-    el('span', { class: 'spacer' }),
-    btn('连接', 'btn btn-primary btn-small', () => void connectHost(host)),
-    btn('编辑', 'btn btn-small', () => hostForm(host)),
-  );
-}
 
 async function deleteHost(h: VaultHost): Promise<void> {
   if (!state.data) return;
@@ -1072,7 +1052,6 @@ async function deleteHost(h: VaultHost): Promise<void> {
   state.data.hosts = state.data.hosts.filter((x) => x.id !== h.id);
   if (state.selectedHostId === h.id) state.selectedHostId = null;
   renderHosts();
-  renderDetailBar();
   void saveVault();
 }
 
@@ -1156,8 +1135,7 @@ function hostForm(existing?: VaultHost): void {
     state.selectedHostId = updated.id;
     modal.close();
     renderHosts();
-    renderDetailBar();
-    void saveVault();
+      void saveVault();
   });
 
   const body = el('div', { class: 'modal-body form-grid' },
@@ -1276,8 +1254,7 @@ function importVaultDialog(): void {
       }
       modal.close();
       renderHosts();
-      renderDetailBar();
-      resetIdleTimer();
+          resetIdleTimer();
       void saveVault();
       toast(modeOverwrite.checked ? '已覆盖导入保险库' : '已合并导入保险库', 'success');
     } catch (e) {
