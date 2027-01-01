@@ -876,6 +876,13 @@ function buildMainView(): void {
     });
     terminal.fitNow();
   })();
+  // Surface chunk-load / constructor failures immediately instead of
+  // leaving the Connect button silently dead (stale cached index after a
+  // deploy points at chunk hashes that no longer exist).
+  terminalReady.catch((e) => {
+    updateTermStatus('error', '终端组件加载失败');
+    toast(`终端组件加载失败：${errText(e)}。请刷新页面重试。`, 'error');
+  });
 }
 
 function updateTermStatus(s: TermState, message?: string): void {
@@ -921,8 +928,32 @@ async function connectHost(host: VaultHost): Promise<void> {
   renderHosts();
   renderDetailBar();
   sftpPanel?.detach();
-  await terminalReady;
-  await terminal?.connect(host);
+  // Immediate feedback before any await: a click must never look dead.
+  if (termStatusEl) {
+    termStatusEl.textContent = `连接中 ${host.alias}…`;
+    termStatusEl.className = 'term-status term-connecting';
+  }
+  try {
+    await terminalReady;
+  } catch (e) {
+    updateTermStatus('error', '终端组件加载失败');
+    if (await confirmDialog('终端组件加载失败',
+      `终端组件未能加载（${errText(e)}），多半是部署更新后浏览器缓存了旧页面。刷新页面后重新登录即可恢复。现在刷新吗？`)) {
+      location.reload();
+    }
+    return;
+  }
+  if (!terminal) {
+    updateTermStatus('error', '终端未初始化');
+    toast('终端未初始化，请刷新页面重试。', 'error');
+    return;
+  }
+  try {
+    await terminal.connect(host);
+  } catch (e) {
+    updateTermStatus('error', `连接失败：${errText(e)}`);
+    toast(`连接 ${host.alias} 失败：${errText(e)}`, 'error');
+  }
 }
 
 function enterMain(): void {
