@@ -71,8 +71,22 @@ export class TerminalSession {
     this.safeFit();
   }
 
+  private fitQueued = false;
   private safeFit(): void {
-    try { this.fit.fit(); } catch { /* container hidden */ }
+    // Debounce via rAF and skip no-op resizes: FitAddon resizing the terminal
+    // can change the container size, retriggering ResizeObserver in a loop
+    // that makes the whole view jitter.
+    if (this.fitQueued) return;
+    this.fitQueued = true;
+    requestAnimationFrame(() => {
+      this.fitQueued = false;
+      try {
+        const dims = this.fit.proposeDimensions();
+        if (!dims) return;
+        if (dims.cols === this.term.cols && dims.rows === this.term.rows) return;
+        this.fit.fit();
+      } catch { /* container hidden */ }
+    });
   }
 
   fitNow(): void { this.safeFit(); this.term.focus(); }
