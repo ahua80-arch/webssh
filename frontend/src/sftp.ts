@@ -269,7 +269,7 @@ export class SftpPanel {
       el('div', { class: 'sftp-pathrow' }, pathInput, btn('前往', 'btn btn-small', () => void this.navigate(pathInput.value.trim() || '/'))),
       progressWrap,
       el('div', { class: 'sftp-listwrap' }, table),
-      el('div', { class: 'sftp-hint' }, '双击目录进入，双击文件编辑；可拖放文件到此处上传'),
+      el('div', { class: 'sftp-hint' }, '单击目录进入，单击文件编辑；可拖放文件到此处上传'),
       fileInput,
     );
     this.els = { pathInput, crumbs, tbody, status, progressWrap, progressBar, progressLabel };
@@ -375,7 +375,8 @@ export class SftpPanel {
         el('td', { class: 'col-perm mono' }, permString(entry.permissions, entry.kind)),
         ops,
       );
-      row.addEventListener('dblclick', () => {
+      // Single click on the name: pointer cursor means click, not dblclick.
+      nameCell.addEventListener('click', () => {
         if (entry.kind === 'directory') void this.navigate(joinPath(this.cwd, entry.name));
         else if (entry.kind === 'file') void this.openFile(entry);
         else this.hooks.toast(entry.kind === 'symlink' ? READ_ERRORS.symlink : '该类型不支持打开', 'error');

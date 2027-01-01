@@ -203,10 +203,11 @@ textarea.key-area { resize: vertical; font-size: 12px; }
 .sftp-pathrow { display: flex; gap: 6px; margin-bottom: 8px; }
 .sftp-path { flex: 1; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
 .sftp-listwrap { flex: 1; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); min-height: 0; }
-.sftp-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.sftp-table { width: 100%; border-collapse: collapse; font-size: 13px; user-select: none; -webkit-user-select: none; }
 .sftp-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 8px; background: var(--bg3); position: sticky; top: 0; }
 .sftp-table td { padding: 7px 8px; border-top: 1px solid var(--border); vertical-align: middle; }
-.sftp-table tr.is-dir .col-name { color: var(--dir); cursor: pointer; }
+.sftp-table .col-name { cursor: pointer; }
+.sftp-table tr.is-dir .col-name { color: var(--dir); }
 .sftp-table tbody tr:hover { background: var(--bg3); }
 .file-icon { margin-right: 6px; }
 .col-size, .col-time, .col-perm { color: var(--muted); white-space: nowrap; }
