@@ -800,7 +800,7 @@ function buildMainView(): void {
   search.addEventListener('input', () => { state.search = search.value.trim().toLowerCase(); renderHosts(); });
   hostListEl = el('div', { class: 'host-list' });
 
-  asideEl = el('aside', { class: 'aside' },
+  asideEl = el('aside', { class: 'aside' + (localStorage.getItem('webssh-aside-collapsed') === '1' ? ' collapsed' : '') },
     el('div', { class: 'aside-tools' }, search, btn('＋ 新增', 'btn btn-primary btn-small', () => hostForm())),
     hostListEl,
     el('div', { class: 'aside-foot' },
@@ -833,7 +833,17 @@ function buildMainView(): void {
   );
 
   const header = el('header', { class: 'app-header' },
-    btn('☰', 'btn btn-ghost only-mobile', () => asideEl.classList.toggle('open')),
+    btn('☰', 'btn btn-ghost', () => {
+      // Desktop: collapse/expand the list to give the terminal the width.
+      // Mobile: the list is an overlay drawer.
+      if (window.matchMedia('(max-width: 820px)').matches) {
+        asideEl.classList.toggle('open');
+      } else {
+        const collapsed = asideEl.classList.toggle('collapsed');
+        localStorage.setItem('webssh-aside-collapsed', collapsed ? '1' : '0');
+        terminal?.fitNow();
+      }
+    }),
     el('strong', { class: 'app-title' }, 'WebSSH'),
     saveStatusEl,
     el('span', { class: 'spacer' }),
