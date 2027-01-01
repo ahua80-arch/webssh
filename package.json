@@ -43,7 +43,10 @@
   "cloudflare": {
     "bindings": {
       "AUTH_SECRET": {
-        "description": "加密 TOTP 密钥的机密。填一段长随机字符串（可用密码管理器生成，或 `openssl rand -base64 32`），之后不要更换（换了 TOTP 登录会失败）。"
+        "description": "**必填**。加密 TOTP 密钥的机密，填一段长随机字符串（可用密码管理器生成，或 `openssl rand -base64 32`），之后不要更换（换了 TOTP 登录会失败）。"
+      },
+      "SETUP_TOKEN": {
+        "description": "**可选，不填留空**。首次初始化口令，防止部署后被他人抢先初始化。填了的话首次向导会要求输入同一串，初始化完成后可删除。"
       }
     }
   }

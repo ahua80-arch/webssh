@@ -1,8 +1,6 @@
 # Copy to .dev.vars for local development. Never commit real values.
-# Only AUTH_SECRET is listed: the Deploy to Cloudflare button prompts for
-# every entry here and prefills a generated value. That is fine for
-# AUTH_SECRET (never typed by hand) but would lock you out with
-# SETUP_TOKEN, whose value the setup wizard asks you to enter.
-# To use SETUP_TOKEN, set it yourself: `wrangler secret put SETUP_TOKEN`
-# or in the dashboard, with a value you know.
+# The Deploy to Cloudflare button prompts for both entries below.
+# AUTH_SECRET is required. SETUP_TOKEN is optional: leave it empty to
+# skip it, or set a value you know (the setup wizard will ask for it).
 AUTH_SECRET=
+SETUP_TOKEN=

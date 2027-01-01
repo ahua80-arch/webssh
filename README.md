@@ -32,7 +32,7 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ahua80-arch/webssh)
 
-点击按钮，Cloudflare 会把本仓库克隆到你的 GitHub 账号、自动创建 Durable Object 等资源并部署；设置页面会提示填写 `AUTH_SECRET` 机密：填一段长随机字符串（可用密码管理器生成），之后不要更换。部署完成后**立即**打开 Worker 地址完成首次设置向导（设主密码、绑定 TOTP、可选注册 Passkey、保存恢复码与恢复密钥），防止他人抢先初始化。
+点击按钮，Cloudflare 会把本仓库克隆到你的 GitHub 账号、自动创建 Durable Object 等资源并部署；设置页面会提示两个机密：`AUTH_SECRET` 必填，填一段长随机字符串（可用密码管理器生成），之后不要更换；`SETUP_TOKEN` 可选，不填留空，填了的话首次向导会要求输入同一串。部署完成后**立即**打开 Worker 地址完成首次设置向导（设主密码、绑定 TOTP、可选注册 Passkey、保存恢复码与恢复密钥），防止他人抢先初始化。
 
 ### 方式二：Workers Builds 手动连接 GitHub
 
