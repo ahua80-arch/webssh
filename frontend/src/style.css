@@ -174,7 +174,9 @@ textarea.key-area { resize: vertical; font-size: 12px; }
 .term-container .xterm { height: 100%; padding: 6px; background: var(--term-bg); }
 /* xterm.css defaults the viewport to black; without this the padding /
    uncovered area shows as a thick black frame in light theme. */
-.term-container .xterm-viewport { background-color: var(--term-bg); }
+/* Specificity must beat xterm.css (.xterm .xterm-viewport), whose chunk
+   loads after this stylesheet. */
+.term-container .xterm .xterm-viewport { background-color: var(--term-bg); }
 .editor-host { position: absolute; inset: 0; pointer-events: none; }
 .editor-drawer {
   position: absolute; inset: 0; display: flex; flex-direction: column; pointer-events: auto;
