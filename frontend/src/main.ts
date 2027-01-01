@@ -1,0 +1,1349 @@
+// WebSSH frontend: setup wizard, unlock, host vault, terminal, SFTP, settings.
+// Vault plaintext and keys live only in memory; cross-tab sharing uses
+// BroadcastChannel, so closing all tabs locks everything.
+
+import QRCode from 'qrcode';
+import type { AuthStatus, SettingsInfo, VaultBlob, VaultData, VaultHost } from '../../src/shared/protocol';
+import {
+  api, apiPut, errText, ApiError, passkeySupported, registerPasskey, authenticatePasskey,
+} from './api';
+import {
+  createVault, encryptVaultData, rewrapForNewPassword, unlockWithPassword, unlockWithRecoveryKey,
+  decryptPayload, verifyMasterPassword, generateRecoveryCodes, recoveryCodeHashes, normalizeCode,
+  passwordStrength, VaultDecryptError,
+} from './crypto';
+import { el, btn, field, textInput, passwordInput, secretField, downloadBlob } from './dom';
+import type { TerminalSession, TermState } from './terminal';
+import type { SftpPanel } from './sftp';
+import './style.css';
+
+const DEFAULT_SETTINGS = { idleLockMinutes: 30, autoConnectFromLink: false };
+
+interface State {
+  status: AuthStatus | null;
+  authenticated: boolean;
+  data: VaultData | null;
+  blob: VaultBlob | null;
+  version: number;
+  vaultKeyRaw: Uint8Array | null;
+  recoveryUnlocked: boolean;
+  selectedHostId: string | null;
+  currentHostId: string | null;
+  search: string;
+  saveState: 'idle' | 'saving' | 'saved' | 'error' | 'conflict';
+}
+
+const state: State = {
+  status: null, authenticated: false, data: null, blob: null, version: 0,
+  vaultKeyRaw: null, recoveryUnlocked: false, selectedHostId: null,
+  currentHostId: null, search: '', saveState: 'idle',
+};
+
+const app = document.getElementById('app')!;
+const lockView = el('div', { class: 'lock-view' });
+const mainView = el('div', { class: 'main-view hidden' });
+const modalRoot = el('div', { class: 'modal-root' });
+const toastRoot = el('div', { class: 'toast-root' });
+app.append(lockView, mainView, modalRoot, toastRoot);
+
+let terminal: TerminalSession | null = null;
+let sftpPanel: SftpPanel | null = null;
+let hostListEl: HTMLElement;
+let saveStatusEl: HTMLElement;
+let termStatusEl: HTMLElement;
+let detailBarEl: HTMLElement;
+let asideEl: HTMLElement;
+let sftpWrapEl: HTMLElement;
+let bannerEl: HTMLElement;
+
+// ---------- Toast / modal ----------
+
+function toast(message: string, kind: 'info' | 'error' | 'success' = 'info'): void {
+  const t = el('div', { class: `toast toast-${kind}` }, message);
+  toastRoot.append(t);
+  setTimeout(() => t.classList.add('show'), 10);
+  setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, 4200);
+}
+
+interface ModalHandle { close: () => void; body: HTMLElement }
+
+function showModal(title: string, body: HTMLElement, opts: { wide?: boolean; onClose?: () => void } = {}): ModalHandle {
+  const overlay = el('div', { class: 'modal-overlay' });
+  const close = () => { overlay.remove(); opts.onClose?.(); };
+  const box = el('div', { class: `modal${opts.wide ? ' modal-wide' : ''}` },
+    el('div', { class: 'modal-head' }, el('strong', {}, title), btn('✕', 'btn btn-ghost btn-small', close)),
+    body);
+  overlay.append(box);
+  overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
+  modalRoot.append(overlay);
+  const first = box.querySelector<HTMLElement>('input, textarea, select, button.btn-primary');
+  first?.focus();
+  return { close, body };
+}
+
+function confirmDialog(title: string, message: string, danger = false): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v: boolean) => { if (!done) { done = true; modal.close(); resolve(v); } };
+    const body = el('div', { class: 'modal-body' },
+      el('p', { class: 'modal-text' }, message),
+      el('div', { class: 'modal-actions' },
+        btn('取消', 'btn', () => finish(false)),
+        btn(danger ? '确定' : '确认', `btn ${danger ? 'btn-danger' : 'btn-primary'}`, () => finish(true))));
+    const modal = showModal(title, body, { onClose: () => { if (!done) { done = true; resolve(false); } } });
+  });
+}
+
+function promptDialog(title: string, label: string, initial = ''): Promise<string | null> {
+  return new Promise((resolve) => {
+    let done = false;
+    const input = textInput({ value: initial });
+    const finish = (v: string | null) => { if (!done) { done = true; modal.close(); resolve(v); } };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') finish(input.value); });
+    const body = el('div', { class: 'modal-body' },
+      field(label, input),
+      el('div', { class: 'modal-actions' },
+        btn('取消', 'btn', () => finish(null)),
+        btn('确定', 'btn btn-primary', () => finish(input.value))));
+    const modal = showModal(title, body, { onClose: () => { if (!done) { done = true; resolve(null); } } });
+    input.select();
+  });
+}
+
+async function copyText(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制', 'success');
+  } catch {
+    toast('复制失败，请手动选择复制', 'error');
+  }
+}
+
+function codesBlock(codes: string[], recoveryKey?: string): HTMLElement {
+  const wrap = el('div', { class: 'codes-block' });
+  if (recoveryKey) {
+    wrap.append(
+      el('div', { class: 'codes-label' }, '主密码恢复密钥（忘记主密码时用它解锁保险库）'),
+      el('div', { class: 'recovery-key mono' }, recoveryKey),
+    );
+  }
+  wrap.append(
+    el('div', { class: 'codes-label' }, '恢复码（每个只能用一次，用于替代 TOTP/Passkey 登录）'),
+    el('div', { class: 'codes-grid' }, ...codes.map((c) => el('span', { class: 'code-item mono' }, c))),
+    btn('复制全部', 'btn btn-small', () => void copyText(
+      [...(recoveryKey ? [`主密码恢复密钥: ${recoveryKey}`] : []), '恢复码:', ...codes].join('\n'))),
+  );
+  return wrap;
+}
+
+// ---------- BroadcastChannel cross-tab unlock sharing ----------
+
+const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('webssh-vault') : null;
+let bcWaiter: ((msg: Record<string, unknown>) => void) | null = null;
+
+channel?.addEventListener('message', (ev: MessageEvent) => {
+  const msg = ev.data as Record<string, unknown>;
+  if (!msg || typeof msg.type !== 'string') return;
+  if (msg.type === 'request' && state.data && state.blob && state.vaultKeyRaw) {
+    channel.postMessage({
+      type: 'state', id: msg.id, data: state.data, blob: state.blob,
+      version: state.version, vaultKeyRaw: state.vaultKeyRaw,
+    });
+  } else if (msg.type === 'state' && bcWaiter) {
+    bcWaiter(msg);
+  } else if (msg.type === 'activity' && state.data) {
+    resetIdleTimer();
+  } else if (msg.type === 'lock' && state.data) {
+    lockVault(false);
+  } else if (msg.type === 'logout') {
+    state.authenticated = false;
+    if (state.data) lockVault(false);
+    void refreshStatusAndRender();
+  } else if (msg.type === 'update' && state.data) {
+    const version = Number(msg.version ?? 0);
+    if (version > state.version) {
+      state.data = msg.data as VaultData;
+      state.blob = msg.blob as VaultBlob;
+      state.version = version;
+      renderHosts();
+    }
+  }
+});
+
+function requestSharedState(): Promise<boolean> {
+  if (!channel) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const id = Math.random().toString(36).slice(2);
+    const timer = setTimeout(() => { bcWaiter = null; resolve(false); }, 600);
+    bcWaiter = (msg) => {
+      if (msg.id !== id) return;
+      clearTimeout(timer);
+      bcWaiter = null;
+      state.data = msg.data as VaultData;
+      state.blob = msg.blob as VaultBlob;
+      state.version = Number(msg.version ?? 0);
+      state.vaultKeyRaw = msg.vaultKeyRaw as Uint8Array;
+      resolve(true);
+    };
+    channel.postMessage({ type: 'request', id });
+  });
+}
+
+// ---------- Vault save ----------
+
+let saveChain: Promise<void> = Promise.resolve();
+
+function setSaveState(s: State['saveState']): void {
+  state.saveState = s;
+  if (!saveStatusEl) return;
+  const labels = { idle: '', saving: '保存中…', saved: '已保存', error: '保存失败，点击重试', conflict: '版本冲突' };
+  saveStatusEl.textContent = labels[s];
+  saveStatusEl.className = `save-status save-${s}`;
+}
+
+function saveVault(): Promise<void> {
+  saveChain = saveChain.then(async () => {
+    if (!state.data || !state.blob || !state.vaultKeyRaw) return;
+    setSaveState('saving');
+    try {
+      const blob = await encryptVaultData(state.blob, state.vaultKeyRaw, state.data);
+      const r = await apiPut<{ version: number }>('/api/vault', { version: state.version, blob });
+      state.blob = blob;
+      state.version = r.version;
+      setSaveState('saved');
+      channel?.postMessage({ type: 'update', data: state.data, blob: state.blob, version: state.version });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        setSaveState('conflict');
+        const reload = await confirmDialog('保险库版本冲突',
+          '服务器上的保险库已被其他标签页或设备更新。重新加载将放弃本地未保存的修改。是否重新加载？', true);
+        if (reload) await reloadVault();
+      } else {
+        setSaveState('error');
+        toast(`保存失败：${errText(e)}`, 'error');
+      }
+    }
+  });
+  return saveChain;
+}
+
+async function reloadVault(): Promise<void> {
+  if (!state.vaultKeyRaw) return;
+  try {
+    const r = await api<{ version: number; blob: VaultBlob }>('/api/vault');
+    state.data = await decryptPayload(r.blob, state.vaultKeyRaw);
+    state.blob = r.blob;
+    state.version = r.version;
+    setSaveState('saved');
+    renderHosts();
+    toast('已重新加载保险库', 'success');
+  } catch (e) {
+    toast(`重新加载失败：${errText(e)}`, 'error');
+  }
+}
+
+// ---------- Lock / unlock ----------
+
+let idleTimer: number | undefined;
+function resetIdleTimer(): void {
+  window.clearTimeout(idleTimer);
+  const minutes = state.data?.settings.idleLockMinutes ?? 0;
+  if (!state.data || !minutes || minutes <= 0) return;
+  idleTimer = window.setTimeout(() => {
+    toast('因空闲已自动锁定（终端连接保持）');
+    lockVault(true);
+  }, minutes * 60_000);
+}
+let lastActivityPost = 0;
+for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
+  window.addEventListener(ev, () => {
+    resetIdleTimer();
+    const now = Date.now();
+    if (state.data && now - lastActivityPost > 30_000) {
+      lastActivityPost = now;
+      channel?.postMessage({ type: 'activity' });
+    }
+  }, { passive: true });
+}
+
+function lockVault(broadcast: boolean): void {
+  state.data = null;
+  state.blob = null;
+  state.vaultKeyRaw = null;
+  state.recoveryUnlocked = false;
+  window.clearTimeout(idleTimer);
+  if (broadcast) channel?.postMessage({ type: 'lock' });
+  mainView.classList.add('hidden');
+  lockView.classList.remove('hidden');
+  if (hostListEl) hostListEl.replaceChildren();
+  renderUnlock();
+}
+
+async function refreshStatusAndRender(): Promise<void> {
+  try {
+    state.status = await api<AuthStatus>('/api/auth/status');
+    state.authenticated = state.status.authenticated;
+  } catch { /* keep previous */ }
+  if (state.status && !state.status.initialized) renderSetup();
+  else renderUnlock();
+}
+
+function lockCard(title: string, subtitle: string): { card: HTMLElement; body: HTMLElement } {
+  const body = el('div', { class: 'lock-body' });
+  const card = el('div', { class: 'lock-card' },
+    el('div', { class: 'lock-logo' }, '⌘'),
+    el('h1', {}, title),
+    el('p', { class: 'lock-subtitle' }, subtitle),
+    body);
+  lockView.replaceChildren(el('div', { class: 'lock-wrap' }, card));
+  return { card, body };
+}
+
+function errorLine(): { node: HTMLElement; show: (m: string) => void; clear: () => void } {
+  const node = el('div', { class: 'form-error hidden' });
+  return {
+    node,
+    show: (m) => { node.textContent = m; node.classList.remove('hidden'); },
+    clear: () => node.classList.add('hidden'),
+  };
+}
+
+function renderUnlock(): void {
+  const status = state.status;
+  const { body } = lockCard('WebSSH', state.authenticated
+    ? '已通过二验，输入主密码解锁保险库'
+    : '输入主密码，并完成一项二验（TOTP / Passkey / 恢复码）');
+  const err = errorLine();
+
+  if (status && !status.authSecretConfigured) {
+    body.append(el('div', { class: 'form-warn' }, '警告：服务器未配置 AUTH_SECRET，登录会话安全性降低。'));
+  }
+
+  // Master password / recovery key
+  let useRecoveryKey = false;
+  const masterInput = passwordInput();
+  const recoveryKeyInput = textInput({ placeholder: 'XXXX-XXXX-XXXX-…' });
+  recoveryKeyInput.classList.add('hidden');
+  const toggleRecovery = btn('忘记主密码？用恢复密钥解锁', 'btn btn-ghost btn-small', () => {
+    useRecoveryKey = !useRecoveryKey;
+    masterInput.classList.toggle('hidden', useRecoveryKey);
+    recoveryKeyInput.classList.toggle('hidden', !useRecoveryKey);
+    toggleRecovery.textContent = useRecoveryKey ? '改用主密码解锁' : '忘记主密码？用恢复密钥解锁';
+    (useRecoveryKey ? recoveryKeyInput : masterInput).focus();
+  });
+  body.append(field('主密码 / 恢复密钥', el('span', { class: 'stack' }, masterInput, recoveryKeyInput)), toggleRecovery);
+
+  // Second factor tabs
+  let method: 'totp' | 'passkey' | 'recovery' = 'totp';
+  const totpInput = textInput({ inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '6 位验证码', maxlength: '6' });
+  const recoveryInput = textInput({ placeholder: 'XXXX-XXXX-XXXX' });
+  const passkeyBtn = btn('使用 Passkey 登录', 'btn btn-block', () => void submit('passkey'));
+  const panes: Record<string, HTMLElement> = {
+    totp: field('TOTP 验证码', totpInput),
+    passkey: el('div', { class: 'field' }, passkeyBtn),
+    recovery: field('恢复码（使用后失效）', recoveryInput),
+  };
+  if (!state.authenticated) {
+    const tabs = el('div', { class: 'tabs' });
+    const tabDefs: [('totp' | 'passkey' | 'recovery'), string, boolean][] = [
+      ['totp', 'TOTP', Boolean(status?.totpEnabled)],
+      ['passkey', 'Passkey', passkeySupported() && (status?.passkeyCount ?? 0) > 0],
+      ['recovery', '恢复码', true],
+    ];
+    if (!tabDefs.find(([m]) => m === method)?.[2]) method = tabDefs.find(([, , ok]) => ok)?.[0] ?? 'recovery';
+    for (const [m, label, enabled] of tabDefs) {
+      const t = btn(label, `tab${m === method ? ' active' : ''}`, () => {
+        method = m;
+        tabs.querySelectorAll('.tab').forEach((x) => x.classList.remove('active'));
+        t.classList.add('active');
+        for (const [k, pane] of Object.entries(panes)) pane.classList.toggle('hidden', k !== m);
+      });
+      t.disabled = !enabled;
+      tabs.append(t);
+    }
+    body.append(el('div', { class: 'field-label' }, '第二重验证'), tabs, panes.totp, panes.passkey, panes.recovery);
+    for (const [k, pane] of Object.entries(panes)) pane.classList.toggle('hidden', k !== method);
+  }
+
+  const unlockBtn = btn(state.authenticated ? '解锁' : '登录并解锁', 'btn btn-primary btn-block', () => void submit(method));
+  body.append(err.node, unlockBtn);
+  for (const input of [masterInput, recoveryKeyInput, totpInput, recoveryInput]) {
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') void submit(method); });
+  }
+  masterInput.focus();
+
+  async function submit(m: typeof method): Promise<void> {
+    err.clear();
+    unlockBtn.disabled = true;
+    passkeyBtn.disabled = true;
+    try {
+      if (!state.authenticated) {
+        try {
+          if (m === 'totp') {
+            if (!totpInput.value.trim()) { err.show('请输入 TOTP 验证码'); return; }
+            await api('/api/auth/totp', { code: totpInput.value.trim() });
+          } else if (m === 'recovery') {
+            if (!recoveryInput.value.trim()) { err.show('请输入恢复码'); return; }
+            await api('/api/auth/recovery', { code: normalizeCode(recoveryInput.value) });
+          } else {
+            await authenticatePasskey();
+          }
+        } catch (e) {
+          err.show(`二验失败：${errText(e, '验证码不正确或已过期')}`);
+          return;
+        }
+        state.authenticated = true;
+        if (state.status) state.status.authenticated = true;
+      }
+      // Fetch + decrypt vault
+      const secret = useRecoveryKey ? recoveryKeyInput.value.trim() : masterInput.value;
+      if (!secret) {
+        err.show(useRecoveryKey ? '请输入恢复密钥' : '已通过二验，请输入主密码解锁');
+        renderUnlockKeepSecret();
+        return;
+      }
+      let blob: VaultBlob;
+      let version: number;
+      try {
+        const r = await api<{ version: number; blob: VaultBlob }>('/api/vault');
+        blob = r.blob;
+        version = r.version;
+      } catch (e) {
+        err.show(`读取保险库失败：${errText(e)}`);
+        return;
+      }
+      try {
+        const unlocked = useRecoveryKey
+          ? await unlockWithRecoveryKey(blob, secret)
+          : await unlockWithPassword(blob, secret);
+        state.data = unlocked.data;
+        state.vaultKeyRaw = unlocked.vaultKeyRaw;
+        state.blob = blob;
+        state.version = version;
+        state.recoveryUnlocked = useRecoveryKey;
+        enterMain();
+        if (useRecoveryKey) toast('已用恢复密钥解锁，建议立即修改主密码', 'success');
+      } catch (e) {
+        if (e instanceof VaultDecryptError) {
+          err.show(useRecoveryKey ? '恢复密钥不正确' : '主密码不正确（已通过二验，只需重新输入主密码）');
+          renderUnlockKeepSecret();
+        } else {
+          err.show(`解锁失败：${errText(e)}`);
+        }
+      }
+    } finally {
+      unlockBtn.disabled = false;
+      passkeyBtn.disabled = false;
+    }
+  }
+
+  // After 2FA succeeds but master password is wrong/missing, re-render in
+  // authenticated mode (master-only) while keeping the error visible.
+  function renderUnlockKeepSecret(): void {
+    if (!state.authenticated) return;
+    const msg = err.node.textContent;
+    renderUnlock();
+    const newErr = lockView.querySelector('.form-error');
+    if (newErr && msg) { newErr.textContent = msg; newErr.classList.remove('hidden'); }
+  }
+}
+
+// ---------- Setup wizard ----------
+
+function renderSetup(): void {
+  const status = state.status;
+  const { body } = lockCard('初始化 WebSSH', '首次使用需要设置主密码与第二重验证');
+  const err = errorLine();
+  let step = 1;
+  let setupId = '';
+  let totpSecret = '';
+  let otpauthUrl = '';
+  let masterPassword = '';
+  let totpCode = '';
+  let passkeyDone = false;
+  let created: Awaited<ReturnType<typeof createVault>> | null = null;
+  let recoveryCodes: string[] = [];
+
+  const stepsBar = el('div', { class: 'steps' });
+  const content = el('div', {});
+  body.append(stepsBar, content, err.node);
+  if (status && !status.authSecretConfigured) {
+    body.prepend(el('div', { class: 'form-warn' }, '警告：服务器未配置 AUTH_SECRET，建议先配置再初始化。'));
+  }
+
+  function renderSteps(): void {
+    const labels = ['主密码', 'TOTP', 'Passkey', '恢复码', '完成'];
+    stepsBar.replaceChildren(...labels.map((l, i) =>
+      el('span', { class: `step${i + 1 === step ? ' active' : ''}${i + 1 < step ? ' done' : ''}` }, `${i + 1}. ${l}`)));
+  }
+
+  function showStep(n: number): void {
+    step = n;
+    err.clear();
+    renderSteps();
+    content.replaceChildren();
+    if (n === 1) stepPassword();
+    else if (n === 2) void stepTotp();
+    else if (n === 3) stepPasskey();
+    else if (n === 4) void stepRecovery();
+    else stepFinish();
+  }
+
+  function stepPassword(): void {
+    const pw = passwordInput('new-password');
+    const pw2 = passwordInput('new-password');
+    const meter = el('div', { class: 'strength' }, el('div', { class: 'strength-bar' }), el('span', { class: 'strength-label' }, ''));
+    const token = passwordInput('off');
+    pw.addEventListener('input', () => {
+      const { score, label } = passwordStrength(pw.value);
+      const bar = meter.querySelector('.strength-bar') as HTMLElement;
+      bar.style.width = `${(score / 4) * 100}%`;
+      bar.className = `strength-bar strength-${score}`;
+      (meter.querySelector('.strength-label') as HTMLElement).textContent = pw.value ? `强度：${label}` : '';
+    });
+    const next = btn('下一步', 'btn btn-primary btn-block', async () => {
+      err.clear();
+      if (pw.value.length < 8) { err.show('主密码至少 8 位'); return; }
+      if (pw.value !== pw2.value) { err.show('两次输入的主密码不一致'); return; }
+      if (status?.setupTokenRequired && !token.value.trim()) { err.show('请输入 SETUP_TOKEN'); return; }
+      next.disabled = true;
+      try {
+        const r = await api<{ setupId: string; totpSecret: string; otpauthUrl: string }>(
+          '/api/setup/start', token.value.trim() ? { setupToken: token.value.trim() } : {});
+        setupId = r.setupId;
+        totpSecret = r.totpSecret;
+        otpauthUrl = r.otpauthUrl;
+        masterPassword = pw.value;
+        created = null; // password may have changed; regenerate vault later
+        recoveryCodes = [];
+        passkeyDone = false;
+        showStep(2);
+      } catch (e) {
+        err.show(`开始初始化失败：${errText(e)}`);
+      } finally { next.disabled = false; }
+    });
+    content.append(
+      el('p', { class: 'modal-text' }, '主密码用于加密保险库，服务器无法恢复，请妥善保管。'),
+      secretField('主密码', pw),
+      meter,
+      secretField('再次输入主密码', pw2),
+    );
+    if (status?.setupTokenRequired) content.append(secretField('SETUP_TOKEN', token, '服务器配置的初始化令牌'));
+    content.append(next);
+    pw.focus();
+  }
+
+  async function stepTotp(): Promise<void> {
+    const canvas = el('canvas', { class: 'qr' });
+    const code = textInput({ inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '6 位验证码', maxlength: '6', value: totpCode });
+    content.append(
+      el('p', { class: 'modal-text' }, '用验证器 App 扫描二维码，或手动输入密钥，然后填入验证码（完成初始化时验证）。'),
+      canvas,
+      el('div', { class: 'mono secret-text' }, totpSecret),
+      btn('复制密钥', 'btn btn-small', () => void copyText(totpSecret)),
+      field('TOTP 验证码', code),
+      el('div', { class: 'modal-actions' },
+        btn('上一步', 'btn', () => showStep(1)),
+        btn('下一步', 'btn btn-primary', () => {
+          if (!/^\d{6}$/.test(code.value.trim())) { err.show('请输入 6 位验证码'); return; }
+          totpCode = code.value.trim();
+          showStep(3);
+        })),
+    );
+    try { await QRCode.toCanvas(canvas, otpauthUrl, { width: 200, margin: 2 }); }
+    catch { canvas.replaceWith(el('div', { class: 'mono secret-text' }, otpauthUrl)); }
+    code.focus();
+  }
+
+  function stepPasskey(): void {
+    const statusLine = el('p', { class: 'modal-text' },
+      passkeyDone ? 'Passkey 已注册。' : '可选：注册 Passkey 作为第二重验证（可与 TOTP 并存）。');
+    const regBtn = btn('注册 Passkey', 'btn btn-block', async () => {
+      err.clear();
+      regBtn.disabled = true;
+      try {
+        await registerPasskey('/api/setup/passkey/options', '/api/setup/passkey/verify', { setupId });
+        passkeyDone = true;
+        statusLine.textContent = 'Passkey 已注册。';
+        toast('Passkey 注册成功', 'success');
+      } catch (e) {
+        err.show(`Passkey 注册失败：${errText(e, '已取消或不受支持')}`);
+      } finally { regBtn.disabled = false; }
+    });
+    if (!passkeySupported()) {
+      regBtn.disabled = true;
+      statusLine.textContent = '当前浏览器不支持 Passkey，可跳过此步。';
+    }
+    content.append(statusLine, regBtn,
+      el('div', { class: 'modal-actions' },
+        btn('上一步', 'btn', () => showStep(2)),
+        btn(passkeyDone ? '下一步' : '跳过', 'btn btn-primary', () => showStep(4))));
+  }
+
+  async function stepRecovery(): Promise<void> {
+    if (!created) {
+      content.append(el('p', { class: 'modal-text' }, '正在生成保险库…'));
+      created = await createVault(masterPassword, { hosts: [], settings: { ...DEFAULT_SETTINGS } });
+      recoveryCodes = generateRecoveryCodes(8);
+      content.replaceChildren();
+    }
+    const saved = el('input', { type: 'checkbox' });
+    const next = btn('下一步', 'btn btn-primary', () => {
+      if (!saved.checked) { err.show('请先确认已保存恢复码与恢复密钥'); return; }
+      showStep(5);
+    });
+    content.append(
+      el('p', { class: 'modal-text warn-text' }, '以下内容只显示这一次，请保存到安全的地方。'),
+      codesBlock(recoveryCodes, created.recoveryKey),
+      el('label', { class: 'check-row' }, saved, el('span', {}, '我已保存恢复码与主密码恢复密钥')),
+      el('div', { class: 'modal-actions' }, btn('上一步', 'btn', () => showStep(3)), next),
+    );
+  }
+
+  function stepFinish(): void {
+    const code = textInput({ inputmode: 'numeric', placeholder: '6 位验证码', maxlength: '6', value: totpCode });
+    const finish = btn('完成初始化', 'btn btn-primary btn-block', async () => {
+      if (!created) return;
+      err.clear();
+      finish.disabled = true;
+      try {
+        await api('/api/setup/finish', {
+          setupId,
+          totpCode: code.value.trim(),
+          vault: created.blob,
+          recoveryCodeHashes: await recoveryCodeHashes(recoveryCodes),
+        });
+        state.authenticated = true;
+        state.data = { hosts: [], settings: { ...DEFAULT_SETTINGS } };
+        state.blob = created.blob;
+        state.vaultKeyRaw = created.vaultKeyRaw;
+        try {
+          const r = await api<{ version: number; blob: VaultBlob }>('/api/vault');
+          state.version = r.version;
+          state.blob = r.blob;
+        } catch { state.version = 1; }
+        masterPassword = '';
+        toast('初始化完成', 'success');
+        enterMain();
+      } catch (e) {
+        err.show(`完成初始化失败：${errText(e, '验证码可能已过期，请返回 TOTP 步骤重新输入')}`);
+      } finally { finish.disabled = false; }
+    });
+    content.append(
+      el('p', { class: 'modal-text' }, '确认 TOTP 验证码仍然有效（过期请改填当前验证码），然后完成初始化。'),
+      field('TOTP 验证码', code),
+      el('div', { class: 'modal-actions' }, btn('上一步', 'btn', () => showStep(4))),
+      finish,
+    );
+  }
+
+  showStep(1);
+}
+
+// ---------- Main view ----------
+
+function newId(): string {
+  return typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `h${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
+let terminalReady: Promise<void> = Promise.resolve();
+let hostParamHandled = false;
+
+function buildMainView(): void {
+  if (mainView.childElementCount) return;
+
+  saveStatusEl = el('span', { class: 'save-status' });
+  saveStatusEl.addEventListener('click', () => { if (state.saveState === 'error') void saveVault(); });
+
+  const search = textInput({ placeholder: '搜索主机…', class: 'search-input' });
+  search.addEventListener('input', () => { state.search = search.value.trim().toLowerCase(); renderHosts(); });
+  hostListEl = el('div', { class: 'host-list' });
+
+  asideEl = el('aside', { class: 'aside' },
+    el('div', { class: 'aside-tools' }, search, btn('＋ 新增', 'btn btn-primary btn-small', () => hostForm())),
+    hostListEl,
+    el('div', { class: 'aside-foot' },
+      btn('批量导入', 'btn btn-small', () => importHostsDialog()),
+      btn('导出保险库', 'btn btn-small', () => void exportVault()),
+      btn('导入保险库', 'btn btn-small', () => importVaultDialog())),
+  );
+
+  termStatusEl = el('span', { class: 'term-status' }, '未连接');
+  detailBarEl = el('div', { class: 'detail-bar hidden' });
+  bannerEl = el('div', { class: 'banner hidden' });
+
+  const termContainer = el('div', { class: 'term-container' });
+  const editorHost = el('div', { class: 'editor-host' });
+  const sftpContainer = el('div', { class: 'sftp-panel' });
+  sftpWrapEl = el('div', { class: 'sftp-wrap hidden' }, sftpContainer);
+
+  const termToolbar = el('div', { class: 'term-toolbar' },
+    termStatusEl,
+    el('span', { class: 'spacer' }),
+    btn('SFTP', 'btn btn-small', () => {
+      sftpWrapEl.classList.toggle('hidden');
+      terminal?.fitNow();
+    }),
+    btn('重连', 'btn btn-small', () => {
+      const host = state.data?.hosts.find((h) => h.id === state.currentHostId);
+      if (host) void connectHost(host);
+      else toast('没有可重连的主机', 'error');
+    }),
+    btn('断开', 'btn btn-small', () => { terminal?.disconnect(); sftpPanel?.detach(); }),
+  );
+
+  const header = el('header', { class: 'app-header' },
+    btn('☰', 'btn btn-ghost only-mobile', () => asideEl.classList.toggle('open')),
+    el('strong', { class: 'app-title' }, 'WebSSH'),
+    saveStatusEl,
+    el('span', { class: 'spacer' }),
+    btn('设置', 'btn btn-small', () => void settingsDialog()),
+    btn('锁定', 'btn btn-small', () => lockVault(true)),
+    btn('退出登录', 'btn btn-small', () => void logout()),
+  );
+
+  mainView.append(header, bannerEl,
+    el('div', { class: 'app-body' }, asideEl,
+      el('section', { class: 'term-section' }, detailBarEl, termToolbar,
+        el('div', { class: 'term-and-sftp' },
+          el('div', { class: 'term-wrap' }, termContainer, editorHost),
+          sftpWrapEl))));
+
+  // Lazy-load xterm/SFTP/CodeMirror so the lock screen stays light.
+  terminalReady = (async () => {
+    const [{ TerminalSession }, { SftpPanel }] = await Promise.all([
+      import('./terminal'), import('./sftp'),
+    ]);
+    terminal = new TerminalSession(termContainer, {
+    onFingerprint: (info) => fingerprintDialog(info),
+    onReady: (sftpPath) => { void sftpPanel?.attach(sftpPath); },
+    onState: (s, message) => updateTermStatus(s, message),
+    onFingerprintAccepted: (hostId, fingerprint) => {
+      const host = state.data?.hosts.find((h) => h.id === hostId);
+      if (host && host.fingerprint !== fingerprint) {
+        host.fingerprint = fingerprint;
+        host.updatedAt = Date.now();
+        void saveVault();
+        toast('主机指纹已保存到保险库', 'success');
+      }
+    },
+  });
+    sftpPanel = new SftpPanel(sftpContainer, editorHost, {
+      confirm: confirmDialog, prompt: promptDialog, toast,
+    });
+    terminal.fitNow();
+  })();
+}
+
+function updateTermStatus(s: TermState, message?: string): void {
+  if (!termStatusEl) return;
+  const alias = terminal?.connectedAlias;
+  const labels: Record<TermState, string> = {
+    idle: '未连接',
+    connecting: `连接中 ${alias ?? ''}…`,
+    fingerprint: '等待指纹确认…',
+    ready: `已连接 ${alias ?? ''}`,
+    closed: message ?? '已断开',
+    error: message ?? '连接错误',
+  };
+  termStatusEl.textContent = labels[s];
+  termStatusEl.className = `term-status term-${s}`;
+}
+
+function fingerprintDialog(info: { fingerprint: string; hostKeyType: string; known: boolean; mismatch: boolean }): Promise<boolean> {
+  const host = state.data?.hosts.find((h) => h.id === state.currentHostId);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v: boolean) => { if (!done) { done = true; modal.close(); resolve(v); } };
+    const body = el('div', { class: 'modal-body' },
+      info.mismatch
+        ? el('p', { class: 'modal-text warn-text' }, '警告：服务器指纹与保险库中保存的不一致，可能是中间人攻击或服务器重装。请仔细核对后再接受。')
+        : el('p', { class: 'modal-text' }, '首次连接该主机，请核对服务器指纹。接受后将保存到保险库。'),
+      el('div', { class: 'fp-box' },
+        el('div', {}, `主机：${host ? `${host.alias}（${host.host}:${host.port}）` : '-'}`),
+        el('div', {}, `密钥类型：${info.hostKeyType || '-'}`),
+        el('div', { class: 'mono fp-text' }, info.fingerprint),
+        info.mismatch && host ? el('div', { class: 'mono fp-old' }, `已保存：${host.fingerprint}`) : null),
+      el('div', { class: 'modal-actions' },
+        btn('拒绝', 'btn btn-danger', () => finish(false)),
+        btn(info.mismatch ? '仍要接受新指纹' : '接受并保存', 'btn btn-primary', () => finish(true))));
+    const modal = showModal('主机指纹确认', body, { onClose: () => { if (!done) { done = true; resolve(false); } } });
+  });
+}
+
+async function connectHost(host: VaultHost): Promise<void> {
+  state.currentHostId = host.id;
+  state.selectedHostId = host.id;
+  asideEl.classList.remove('open');
+  renderHosts();
+  renderDetailBar();
+  sftpPanel?.detach();
+  await terminalReady;
+  await terminal?.connect(host);
+}
+
+function enterMain(): void {
+  buildMainView();
+  lockView.replaceChildren(); // drop password inputs from the DOM
+  lockView.classList.add('hidden');
+  mainView.classList.remove('hidden');
+  renderHosts();
+  renderDetailBar();
+  bannerEl.classList.toggle('hidden', !state.recoveryUnlocked);
+  if (state.recoveryUnlocked) {
+    bannerEl.replaceChildren(
+      el('span', {}, '你使用恢复密钥解锁，建议立即修改主密码。'),
+      btn('修改主密码', 'btn btn-small btn-primary', () => void settingsDialog('password')));
+  }
+  resetIdleTimer();
+  requestAnimationFrame(() => terminal?.fitNow());
+
+  const hostId = hostParamHandled ? null : new URLSearchParams(location.search).get('host');
+  hostParamHandled = true;
+  if (hostId && state.data) {
+    const host = state.data.hosts.find((h) => h.id === hostId);
+    if (host) {
+      state.selectedHostId = host.id;
+      renderHosts();
+      renderDetailBar();
+      if (state.data.settings.autoConnectFromLink) void connectHost(host);
+    }
+  }
+}
+
+async function logout(): Promise<void> {
+  if (!(await confirmDialog('退出登录', '退出后需要重新完成二验与主密码解锁，终端连接将断开。'))) return;
+  terminal?.disconnect(true);
+  sftpPanel?.detach();
+  try { await api('/api/auth/logout', {}); } catch { /* still lock locally */ }
+  state.authenticated = false;
+  channel?.postMessage({ type: 'logout' });
+  lockVault(false);
+  void refreshStatusAndRender();
+}
+
+// ---------- Host list ----------
+
+function hostMatches(h: VaultHost): boolean {
+  if (!state.search) return true;
+  const q = state.search;
+  return [h.alias, h.host, h.group, h.note, h.username].some((s) => s.toLowerCase().includes(q));
+}
+
+function renderHosts(): void {
+  if (!hostListEl || !state.data) return;
+  const hosts = state.data.hosts.filter(hostMatches);
+  const groups = new Map<string, VaultHost[]>();
+  const pinned = hosts.filter((h) => h.pinned);
+  for (const h of hosts) {
+    if (h.pinned) continue;
+    const g = h.group || '未分组';
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g)!.push(h);
+  }
+  const byAlias = (a: VaultHost, b: VaultHost) => a.alias.localeCompare(b.alias);
+  const sections: HTMLElement[] = [];
+  const addSection = (title: string, list: VaultHost[]) => {
+    if (!list.length) return;
+    sections.push(el('div', { class: 'host-group' }, el('div', { class: 'host-group-title' }, title),
+      ...list.sort(byAlias).map(hostCard)));
+  };
+  addSection('📌 置顶', pinned);
+  for (const g of [...groups.keys()].sort()) addSection(g, groups.get(g)!);
+  if (!sections.length) {
+    sections.push(el('div', { class: 'empty-hint' },
+      state.data.hosts.length ? '没有匹配的主机' : '还没有主机，点击「新增」添加'));
+  }
+  hostListEl.replaceChildren(...sections);
+}
+
+function hostCard(h: VaultHost): HTMLElement {
+  const card = el('div', {
+    class: `host-card${h.id === state.selectedHostId ? ' selected' : ''}${h.id === state.currentHostId ? ' current' : ''}`,
+  },
+    el('div', { class: 'host-main' },
+      el('div', { class: 'host-alias' }, `${h.pinned ? '📌 ' : ''}${h.alias}`),
+      el('div', { class: 'host-addr mono' }, `${h.username}@${h.host}:${h.port}`),
+      h.note ? el('div', { class: 'host-note' }, h.note) : null),
+    el('div', { class: 'host-ops' },
+      btn('连接', 'btn btn-primary btn-small', (e) => { e.stopPropagation(); void connectHost(h); }),
+      btn('新标签', 'btn btn-ghost btn-small', (e) => {
+        e.stopPropagation();
+        window.open(`/?host=${encodeURIComponent(h.id)}`, '_blank');
+      }),
+      btn('编辑', 'btn btn-ghost btn-small', (e) => { e.stopPropagation(); hostForm(h); }),
+      btn('删除', 'btn btn-ghost btn-small danger', (e) => { e.stopPropagation(); void deleteHost(h); }),
+    ));
+  card.addEventListener('click', () => {
+    state.selectedHostId = h.id;
+    renderHosts();
+    renderDetailBar();
+  });
+  card.addEventListener('dblclick', () => void connectHost(h));
+  return card;
+}
+
+function renderDetailBar(): void {
+  if (!detailBarEl) return;
+  const host = state.data?.hosts.find((h) => h.id === state.selectedHostId);
+  if (!host) { detailBarEl.classList.add('hidden'); return; }
+  detailBarEl.classList.remove('hidden');
+  detailBarEl.replaceChildren(
+    el('strong', {}, host.alias),
+    el('span', { class: 'mono muted' }, `${host.username}@${host.host}:${host.port}`),
+    host.note ? el('span', { class: 'muted' }, host.note) : el('span'),
+    el('span', { class: 'spacer' }),
+    btn('连接', 'btn btn-primary btn-small', () => void connectHost(host)),
+    btn('编辑', 'btn btn-small', () => hostForm(host)),
+  );
+}
+
+async function deleteHost(h: VaultHost): Promise<void> {
+  if (!state.data) return;
+  if (!(await confirmDialog('删除主机', `确定删除 ${h.alias}（${h.host}:${h.port}）？凭据将一并从保险库删除。`, true))) return;
+  state.data.hosts = state.data.hosts.filter((x) => x.id !== h.id);
+  if (state.selectedHostId === h.id) state.selectedHostId = null;
+  renderHosts();
+  renderDetailBar();
+  void saveVault();
+}
+
+// ---------- Host form ----------
+
+function hostForm(existing?: VaultHost): void {
+  if (!state.data) return;
+  const h: VaultHost = existing ?? {
+    id: newId(), alias: '', group: '', pinned: false, note: '', host: '', port: 22,
+    username: 'root', authMethod: 'publickey', password: '', privateKey: '',
+    initialCommand: '', term: 'xterm-256color', fingerprint: '', updatedAt: Date.now(),
+  };
+  const alias = textInput({ value: h.alias, placeholder: '如 香港主力机' });
+  const group = textInput({ value: h.group, placeholder: '如 香港 / 美国（可空）' });
+  const pinned = el('input', { type: 'checkbox' });
+  pinned.checked = h.pinned;
+  const note = textInput({ value: h.note });
+  const host = textInput({ value: h.host, placeholder: '域名或 IP' });
+  const port = textInput({ value: String(h.port), inputmode: 'numeric' });
+  const username = textInput({ value: h.username });
+  const authMethod = el('select', {},
+    el('option', { value: 'publickey' }, '私钥'),
+    el('option', { value: 'password' }, '密码'));
+  authMethod.value = h.authMethod;
+  const password = passwordInput('off');
+  password.value = h.password ?? '';
+  const privateKey = el('textarea', { class: 'key-area mono', rows: '6', spellcheck: 'false', placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----' });
+  privateKey.value = h.privateKey ?? '';
+  const keyFile = el('input', { type: 'file', class: 'hidden' });
+  keyFile.addEventListener('change', async () => {
+    const f = keyFile.files?.[0];
+    if (f) privateKey.value = await f.text();
+    keyFile.value = '';
+  });
+  const initialCommand = textInput({ value: h.initialCommand, placeholder: '连接后自动执行（可空）' });
+  const term = textInput({ value: h.term });
+  const fingerprint = textInput({ value: h.fingerprint, placeholder: 'SHA256:…（首次连接自动保存）' });
+  const err = errorLine();
+
+  const pwField = secretField('密码', password);
+  const keyField = field('私钥', el('span', { class: 'stack' }, privateKey,
+    btn('从文件选择私钥', 'btn btn-small', () => keyFile.click()), keyFile));
+  const syncAuth = () => {
+    pwField.classList.toggle('hidden', authMethod.value !== 'password');
+    keyField.classList.toggle('hidden', authMethod.value !== 'publickey');
+  };
+  authMethod.addEventListener('change', syncAuth);
+  syncAuth();
+
+  const save = btn(existing ? '保存修改' : '添加主机', 'btn btn-primary', () => {
+    err.clear();
+    const portNum = Number(port.value);
+    if (!host.value.trim()) { err.show('请填写主机地址'); return; }
+    if (!username.value.trim()) { err.show('请填写用户名'); return; }
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) { err.show('端口需为 1–65535'); return; }
+    if (authMethod.value === 'password' && !password.value) { err.show('请填写密码'); return; }
+    if (authMethod.value === 'publickey' && !privateKey.value.trim()) { err.show('请粘贴私钥'); return; }
+    const updated: VaultHost = {
+      id: h.id,
+      alias: alias.value.trim() || host.value.trim(),
+      group: group.value.trim(),
+      pinned: pinned.checked,
+      note: note.value.trim(),
+      host: host.value.trim(),
+      port: portNum,
+      username: username.value.trim(),
+      authMethod: authMethod.value as VaultHost['authMethod'],
+      password: authMethod.value === 'password' ? password.value : '',
+      privateKey: authMethod.value === 'publickey' ? privateKey.value.trim() : '',
+      initialCommand: initialCommand.value,
+      term: term.value.trim() || 'xterm-256color',
+      fingerprint: fingerprint.value.trim(),
+      updatedAt: Date.now(),
+    };
+    if (existing) {
+      const idx = state.data!.hosts.findIndex((x) => x.id === h.id);
+      if (idx >= 0) state.data!.hosts[idx] = updated;
+    } else {
+      state.data!.hosts.push(updated);
+    }
+    state.selectedHostId = updated.id;
+    modal.close();
+    renderHosts();
+    renderDetailBar();
+    void saveVault();
+  });
+
+  const body = el('div', { class: 'modal-body form-grid' },
+    field('别名', alias), field('分组', group),
+    field('主机地址', host), field('端口', port),
+    field('用户名', username), field('认证方式', authMethod),
+    pwField, keyField,
+    field('备注', note), field('终端类型 (TERM)', term),
+    field('初始命令', initialCommand), field('主机指纹', fingerprint),
+    el('label', { class: 'check-row' }, pinned, el('span', {}, '置顶')),
+    err.node,
+    el('div', { class: 'modal-actions' }, btn('取消', 'btn', () => modal.close()), save));
+  const modal = showModal(existing ? '编辑主机' : '新增主机', body, { wide: true });
+}
+
+// ---------- Import / export ----------
+
+function normalizeHost(raw: Record<string, unknown>): VaultHost | null {
+  const host = String(raw.host ?? '').trim();
+  const username = String(raw.username ?? '').trim();
+  if (!host || !username) return null;
+  const port = Number(raw.port ?? 22);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const privateKey = typeof raw.privateKey === 'string' ? raw.privateKey : '';
+  const password = typeof raw.password === 'string' ? raw.password : '';
+  const authMethod = raw.authMethod === 'password' || raw.authMethod === 'publickey'
+    ? raw.authMethod
+    : (privateKey ? 'publickey' : 'password');
+  return {
+    id: newId(),
+    alias: String(raw.alias ?? host).trim() || host,
+    group: String(raw.group ?? ''),
+    pinned: Boolean(raw.pinned),
+    note: String(raw.note ?? ''),
+    host, port, username, authMethod,
+    password: authMethod === 'password' ? password : '',
+    privateKey: authMethod === 'publickey' ? privateKey : '',
+    initialCommand: String(raw.initialCommand ?? ''),
+    term: String(raw.term ?? 'xterm-256color') || 'xterm-256color',
+    fingerprint: String(raw.fingerprint ?? ''),
+    updatedAt: Date.now(),
+  };
+}
+
+function importHostsDialog(): void {
+  const area = el('textarea', { class: 'key-area mono', rows: '10', spellcheck: 'false',
+    placeholder: '粘贴 JSON 数组，如 [{"alias":"…","host":"…","port":22,"username":"root","privateKey":"…"}]' });
+  const err = errorLine();
+  const doImport = btn('导入', 'btn btn-primary', () => {
+    err.clear();
+    let parsed: unknown;
+    try { parsed = JSON.parse(area.value); } catch { err.show('JSON 解析失败'); return; }
+    if (!Array.isArray(parsed)) { err.show('需要 JSON 数组'); return; }
+    const hosts: VaultHost[] = [];
+    let skipped = 0;
+    for (const item of parsed) {
+      const h = item && typeof item === 'object' ? normalizeHost(item as Record<string, unknown>) : null;
+      if (h) hosts.push(h); else skipped++;
+    }
+    if (!hosts.length) { err.show('没有可导入的主机（需含 host 与 username）'); return; }
+    state.data!.hosts.push(...hosts);
+    modal.close();
+    renderHosts();
+    void saveVault();
+    toast(`已导入 ${hosts.length} 台主机${skipped ? `，跳过 ${skipped} 条无效记录` : ''}`, 'success');
+  });
+  const body = el('div', { class: 'modal-body' },
+    el('p', { class: 'modal-text' }, '在本机解析校验，导入后加密保存到保险库。'),
+    field('JSON 数组', area), err.node,
+    el('div', { class: 'modal-actions' }, btn('取消', 'btn', () => modal.close()), doImport));
+  const modal = showModal('批量导入主机', body, { wide: true });
+}
+
+async function exportVault(): Promise<void> {
+  await saveChain;
+  if (!state.blob) return;
+  downloadBlob(new Blob([JSON.stringify(state.blob, null, 2)], { type: 'application/json' }), 'webssh-vault.json');
+  toast('已导出加密保险库文件（仍需主密码或恢复密钥解密）', 'success');
+}
+
+function importVaultDialog(): void {
+  const fileInput = el('input', { type: 'file', accept: '.json,application/json' });
+  const password = passwordInput();
+  const useRecovery = el('input', { type: 'checkbox' });
+  const modeMerge = el('input', { type: 'radio', name: 'import-mode', value: 'merge' });
+  modeMerge.checked = true;
+  const modeOverwrite = el('input', { type: 'radio', name: 'import-mode', value: 'overwrite' });
+  const err = errorLine();
+  const doImport = btn('解密并导入', 'btn btn-primary', async () => {
+    err.clear();
+    const file = fileInput.files?.[0];
+    if (!file) { err.show('请选择保险库文件'); return; }
+    if (!password.value) { err.show('请输入该保险库的主密码（或恢复密钥）'); return; }
+    doImport.disabled = true;
+    try {
+      const blob = JSON.parse(await file.text()) as VaultBlob;
+      if (blob.format !== 1 || !blob.payload || !blob.wrappedKey) { err.show('不是有效的保险库文件'); return; }
+      const unlocked = useRecovery.checked
+        ? await unlockWithRecoveryKey(blob, password.value)
+        : await unlockWithPassword(blob, password.value);
+      if (modeOverwrite.checked) {
+        state.data = unlocked.data;
+      } else {
+        const byId = new Map(state.data!.hosts.map((h) => [h.id, h]));
+        for (const h of unlocked.data.hosts) byId.set(h.id, h);
+        state.data!.hosts = [...byId.values()];
+      }
+      modal.close();
+      renderHosts();
+      renderDetailBar();
+      resetIdleTimer();
+      void saveVault();
+      toast(modeOverwrite.checked ? '已覆盖导入保险库' : '已合并导入保险库', 'success');
+    } catch (e) {
+      err.show(e instanceof VaultDecryptError ? '密码不正确，解密失败' : `导入失败：${errText(e)}`);
+    } finally { doImport.disabled = false; }
+  });
+  const body = el('div', { class: 'modal-body' },
+    field('保险库文件', fileInput),
+    secretField('主密码 / 恢复密钥', password),
+    el('label', { class: 'check-row' }, useRecovery, el('span', {}, '上面填的是恢复密钥')),
+    el('label', { class: 'check-row' }, modeMerge, el('span', {}, '合并（相同 ID 以导入为准）')),
+    el('label', { class: 'check-row' }, modeOverwrite, el('span', {}, '覆盖（替换全部主机与设置）')),
+    err.node,
+    el('div', { class: 'modal-actions' }, btn('取消', 'btn', () => modal.close()), doImport));
+  const modal = showModal('导入保险库', body);
+}
+
+// ---------- Settings ----------
+
+/** Backend timestamps may be seconds or milliseconds; accept both. */
+function fmtTs(ts: number, dateOnly = false): string {
+  if (!ts) return '-';
+  const d = new Date(ts < 1e12 ? ts * 1000 : ts);
+  return dateOnly ? d.toLocaleDateString() : d.toLocaleString();
+}
+
+async function settingsDialog(focusSection?: string): Promise<void> {
+  const body = el('div', { class: 'modal-body settings-body' }, el('p', { class: 'modal-text' }, '加载中…'));
+  const modal = showModal('设置', body, { wide: true });
+  let info: SettingsInfo;
+  try {
+    info = await api<SettingsInfo>('/api/settings');
+  } catch (e) {
+    body.replaceChildren(el('p', { class: 'modal-text warn-text' }, `加载设置失败：${errText(e)}`));
+    return;
+  }
+  renderSettings(body, info, () => void settingsDialog(), modal.close);
+  if (focusSection === 'password') {
+    body.querySelector('.settings-password')?.scrollIntoView();
+  }
+}
+
+function settingsSection(title: string, ...children: (HTMLElement | null)[]): HTMLElement {
+  return el('section', { class: 'settings-section' }, el('h3', {}, title),
+    ...children.filter((c): c is HTMLElement => c !== null));
+}
+
+function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => void, close: () => void): void {
+  // Passkeys
+  const passkeyRows = info.passkeys.map((p) => el('div', { class: 'setting-row' },
+    el('span', {}, p.name || 'Passkey'),
+    el('span', { class: 'muted' }, `创建 ${fmtTs(p.createdAt, true)}${p.lastUsedAt ? `，上次使用 ${fmtTs(p.lastUsedAt, true)}` : ''}`),
+    el('span', { class: 'spacer' }),
+    btn('删除', 'btn btn-ghost btn-small danger', async () => {
+      if (!(await confirmDialog('删除 Passkey', `确定删除「${p.name || 'Passkey'}」？`, true))) return;
+      try {
+        await api('/api/settings/passkey/delete', { id: p.id });
+        toast('已删除 Passkey', 'success');
+        refresh();
+      } catch (e) { toast(`删除失败：${errText(e)}`, 'error'); }
+    })));
+  const addPasskey = btn('添加 Passkey', 'btn btn-small', async () => {
+    const name = await promptDialog('添加 Passkey', '名称（如 手机 / 安全密钥）');
+    if (name === null) return;
+    try {
+      await registerPasskey('/api/settings/passkey/options', '/api/settings/passkey/verify', {}, name || undefined);
+      toast('Passkey 已添加', 'success');
+      refresh();
+    } catch (e) { toast(`添加失败：${errText(e, '已取消或不受支持')}`, 'error'); }
+  });
+  if (!passkeySupported()) addPasskey.disabled = true;
+
+  // TOTP
+  const totpArea = el('div', {});
+  const resetTotp = btn(info.totpEnabled ? '重置 TOTP' : '启用 TOTP', 'btn btn-small', async () => {
+    try {
+      const r = await api<{ totpSecret: string; otpauthUrl: string }>('/api/settings/totp/reset/start', {});
+      const canvas = el('canvas', { class: 'qr' });
+      const code = textInput({ inputmode: 'numeric', placeholder: '6 位验证码', maxlength: '6' });
+      totpArea.replaceChildren(
+        el('p', { class: 'modal-text' }, '扫描二维码绑定新验证器，输入验证码确认。旧 TOTP 在确认后失效。'),
+        canvas,
+        el('div', { class: 'mono secret-text' }, r.totpSecret),
+        field('验证码', code),
+        btn('确认绑定', 'btn btn-primary btn-small', async () => {
+          try {
+            await api('/api/settings/totp/reset/finish', { code: code.value.trim() });
+            toast('TOTP 已更新', 'success');
+            refresh();
+          } catch (e) { toast(`绑定失败：${errText(e)}`, 'error'); }
+        }));
+      try { await QRCode.toCanvas(canvas, r.otpauthUrl, { width: 180, margin: 2 }); } catch { /* secret shown */ }
+    } catch (e) { toast(`操作失败：${errText(e)}`, 'error'); }
+  });
+  const disableTotp = info.totpEnabled ? btn('禁用 TOTP', 'btn btn-small btn-danger', async () => {
+    if (info.passkeys.length === 0) {
+      toast('没有 Passkey 时不能禁用 TOTP，否则只能靠恢复码登录', 'error');
+      return;
+    }
+    if (!(await confirmDialog('禁用 TOTP', '禁用后只能用 Passkey 或恢复码登录。确定？', true))) return;
+    try {
+      await api('/api/settings/totp/disable', {});
+      toast('TOTP 已禁用', 'success');
+      refresh();
+    } catch (e) { toast(`禁用失败：${errText(e)}`, 'error'); }
+  }) : null;
+
+  // Recovery codes
+  const regen = btn('重新生成恢复码', 'btn btn-small', async () => {
+    if (!(await confirmDialog('重新生成恢复码', '旧恢复码将全部失效。新恢复码只显示一次。确定？', true))) return;
+    const codes = generateRecoveryCodes(8);
+    try {
+      await api('/api/settings/recovery/regenerate', { recoveryCodeHashes: await recoveryCodeHashes(codes) });
+      const saved = el('input', { type: 'checkbox' });
+      const m = showModal('新恢复码', el('div', { class: 'modal-body' },
+        el('p', { class: 'modal-text warn-text' }, '只显示这一次，请立即保存。'),
+        codesBlock(codes),
+        el('label', { class: 'check-row' }, saved, el('span', {}, '我已保存')),
+        el('div', { class: 'modal-actions' }, btn('关闭', 'btn btn-primary', () => {
+          if (!saved.checked) { toast('请先确认已保存', 'error'); return; }
+          m.close();
+          refresh();
+        }))));
+    } catch (e) { toast(`重新生成失败：${errText(e)}`, 'error'); }
+  });
+
+  // Change master password
+  const oldPw = passwordInput();
+  const newPw = passwordInput('new-password');
+  const newPw2 = passwordInput('new-password');
+  const pwErr = errorLine();
+  const changePw = btn('修改主密码', 'btn btn-primary btn-small', async () => {
+    pwErr.clear();
+    if (!state.blob || !state.vaultKeyRaw || !state.data) return;
+    if (newPw.value.length < 8) { pwErr.show('新主密码至少 8 位'); return; }
+    if (newPw.value !== newPw2.value) { pwErr.show('两次输入的新主密码不一致'); return; }
+    changePw.disabled = true;
+    try {
+      if (!state.recoveryUnlocked) {
+        if (!(await verifyMasterPassword(state.blob, oldPw.value))) {
+          pwErr.show('旧主密码不正确');
+          return;
+        }
+      }
+      const blob = await rewrapForNewPassword(state.blob, state.vaultKeyRaw, newPw.value, state.data);
+      const r = await apiPut<{ version: number }>('/api/vault', { version: state.version, blob });
+      state.blob = blob;
+      state.version = r.version;
+      state.recoveryUnlocked = false;
+      bannerEl.classList.add('hidden');
+      channel?.postMessage({ type: 'update', data: state.data, blob: state.blob, version: state.version });
+      toast('主密码已修改（恢复密钥不变）', 'success');
+      oldPw.value = newPw.value = newPw2.value = '';
+    } catch (e) {
+      pwErr.show(e instanceof ApiError && e.status === 409
+        ? '保险库版本冲突，请关闭设置后重新加载再试'
+        : `修改失败：${errText(e)}`);
+    } finally { changePw.disabled = false; }
+  });
+  const passwordSection = settingsSection('主密码',
+    state.recoveryUnlocked
+      ? el('p', { class: 'modal-text warn-text' }, '你使用恢复密钥解锁，可直接设置新主密码。')
+      : secretField('旧主密码', oldPw),
+    secretField('新主密码', newPw),
+    secretField('再次输入新主密码', newPw2),
+    pwErr.node, changePw);
+  passwordSection.classList.add('settings-password');
+
+  // Preferences
+  const idleInput = textInput({ inputmode: 'numeric', value: String(state.data?.settings.idleLockMinutes ?? 30) });
+  const autoConnect = el('input', { type: 'checkbox' });
+  autoConnect.checked = Boolean(state.data?.settings.autoConnectFromLink);
+  const savePrefs = btn('保存偏好', 'btn btn-small', () => {
+    if (!state.data) return;
+    const minutes = Number(idleInput.value);
+    if (!Number.isFinite(minutes) || minutes < 0) { toast('空闲锁定分钟数无效（0 表示不自动锁定）', 'error'); return; }
+    state.data.settings.idleLockMinutes = Math.round(minutes);
+    state.data.settings.autoConnectFromLink = autoConnect.checked;
+    resetIdleTimer();
+    void saveVault();
+    toast('偏好已保存', 'success');
+  });
+
+  // Audit
+  const auditArea = el('div', { class: 'audit-area' }, el('span', { class: 'muted' }, '点击加载'));
+  const loadAudit = btn('加载审计日志', 'btn btn-small', async () => {
+    try {
+      const r = await api<{ events: { ts: number; event: string; ip: string; detail: string }[] }>('/api/settings/audit');
+      if (!r.events.length) { auditArea.replaceChildren(el('span', { class: 'muted' }, '暂无记录')); return; }
+      auditArea.replaceChildren(el('table', { class: 'audit-table' },
+        el('thead', {}, el('tr', {}, el('th', {}, '时间'), el('th', {}, '事件'), el('th', {}, 'IP'), el('th', {}, '详情'))),
+        el('tbody', {}, ...r.events.map((e) => el('tr', {},
+          el('td', {}, fmtTs(e.ts)),
+          el('td', {}, e.event),
+          el('td', { class: 'mono' }, e.ip),
+          el('td', {}, e.detail))))));
+    } catch (e) { toast(`加载审计日志失败：${errText(e)}`, 'error'); }
+  });
+
+  body.replaceChildren(
+    info.authSecretConfigured ? el('span') : el('div', { class: 'form-warn' }, '警告：服务器未配置 AUTH_SECRET。'),
+    settingsSection('Passkey', ...(passkeyRows.length ? passkeyRows : [el('p', { class: 'muted' }, '尚未注册 Passkey')]), addPasskey),
+    settingsSection('TOTP', el('p', { class: 'muted' }, info.totpEnabled ? '已启用' : '未启用'),
+      el('div', { class: 'row-gap' }, resetTotp, disableTotp), totpArea),
+    settingsSection('恢复码', el('p', { class: 'muted' }, `剩余可用 ${info.recoveryCodesRemaining} 个`), regen),
+    passwordSection,
+    settingsSection('偏好',
+      field('空闲自动锁定（分钟，0 = 不锁定）', idleInput),
+      el('label', { class: 'check-row' }, autoConnect, el('span', {}, '通过 ?host= 链接打开时自动连接')),
+      savePrefs),
+    settingsSection('会话',
+      el('div', { class: 'row-gap' },
+        btn('立即锁定', 'btn btn-small', () => { close(); lockVault(true); }),
+        btn('退出登录', 'btn btn-small btn-danger', () => { close(); void logout(); }))),
+    settingsSection('审计日志', loadAudit, auditArea),
+  );
+}
+
+// ---------- Boot ----------
+
+async function boot(): Promise<void> {
+  const { body } = lockCard('WebSSH', '加载中…');
+  body.append(el('div', { class: 'spinner' }));
+  try {
+    state.status = await api<AuthStatus>('/api/auth/status');
+  } catch (e) {
+    body.replaceChildren(
+      el('p', { class: 'modal-text warn-text' }, `无法连接服务器：${errText(e)}`),
+      btn('重试', 'btn btn-primary btn-block', () => void boot()));
+    return;
+  }
+  state.authenticated = state.status.authenticated;
+  if (!state.status.initialized) {
+    renderSetup();
+    return;
+  }
+  if (state.authenticated && (await requestSharedState())) {
+    enterMain();
+    return;
+  }
+  renderUnlock();
+}
+
+void boot();

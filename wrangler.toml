@@ -1,0 +1,29 @@
+name = "webssh"
+main = "src/worker.ts"
+compatibility_date = "2026-07-01"
+workers_dev = true
+
+[build]
+command = "npm run build:web"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = true
+
+[[durable_objects.bindings]]
+name = "VAULT"
+class_name = "VaultDO"
+
+[[durable_objects.bindings]]
+name = "SSH_SESSIONS"
+class_name = "SSHSessionDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VaultDO", "SSHSessionDO"]
+
+# Optional secrets (set via `wrangler secret put` or dashboard):
+# AUTH_SECRET  - encrypts the TOTP secret at rest; strongly recommended.
+# SETUP_TOKEN  - if set, first-run setup requires this token.

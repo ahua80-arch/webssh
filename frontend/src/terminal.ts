@@ -1,0 +1,210 @@
+// xterm.js terminal + SSH WebSocket session (protocol per protocol.ts).
+
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { WebLinksAddon } from '@xterm/addon-web-links';
+import '@xterm/xterm/css/xterm.css';
+import type { ConnectMessage, VaultHost } from '../../src/shared/protocol';
+import { api, errText } from './api';
+
+export type TermState = 'idle' | 'connecting' | 'fingerprint' | 'ready' | 'closed' | 'error';
+
+export interface TerminalCallbacks {
+  /** Return true to accept the host key. Called only for unknown/mismatched keys. */
+  onFingerprint: (info: { fingerprint: string; hostKeyType: string; known: boolean; mismatch: boolean }) => Promise<boolean>;
+  onReady: (sftpPath: string) => void;
+  onState: (state: TermState, message?: string) => void;
+  /** Persist a newly accepted fingerprint into the vault. */
+  onFingerprintAccepted: (hostId: string, fingerprint: string) => void;
+}
+
+export class TerminalSession {
+  readonly term: Terminal;
+  private fit = new FitAddon();
+  private ws: WebSocket | null = null;
+  private resizeObs: ResizeObserver | null = null;
+  private host: VaultHost | null = null;
+  private cb: TerminalCallbacks;
+  state: TermState = 'idle';
+
+  constructor(container: HTMLElement, cb: TerminalCallbacks) {
+    this.cb = cb;
+    this.term = new Terminal({
+      cursorBlink: true,
+      fontSize: 14,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      scrollback: 5000,
+      theme: {
+        background: '#0b0e14', foreground: '#d6deeb', cursor: '#7ee787',
+        selectionBackground: '#264f78', black: '#1c2433', brightBlack: '#5b6b82',
+      },
+    });
+    this.term.loadAddon(this.fit);
+    this.term.loadAddon(new WebLinksAddon());
+    this.term.open(container);
+    this.term.onData((data) => {
+      if (this.ws?.readyState === WebSocket.OPEN && this.state === 'ready') {
+        this.ws.send(new TextEncoder().encode(data));
+      }
+    });
+    this.term.onResize(({ cols, rows }) => {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+      }
+    });
+    this.resizeObs = new ResizeObserver(() => this.safeFit());
+    this.resizeObs.observe(container);
+    this.safeFit();
+  }
+
+  private safeFit(): void {
+    try { this.fit.fit(); } catch { /* container hidden */ }
+  }
+
+  fitNow(): void { this.safeFit(); this.term.focus(); }
+
+  private setState(s: TermState, message?: string): void {
+    this.state = s;
+    this.cb.onState(s, message);
+  }
+
+  get connectedHostId(): string | null { return this.host?.id ?? null; }
+  get connectedAlias(): string { return this.host?.alias ?? ''; }
+
+  async connect(host: VaultHost): Promise<void> {
+    this.disconnect(true);
+    this.host = host;
+    this.setState('connecting');
+    this.term.reset();
+    this.safeFit();
+    let sessionId: string;
+    let ticket: string;
+    try {
+      const r = await api<{ sessionId: string; ticket: string }>('/api/ssh/session', {});
+      sessionId = r.sessionId;
+      ticket = r.ticket;
+    } catch (e) {
+      this.setState('error', errText(e, '创建会话失败'));
+      this.term.writeln(`\r\n[创建会话失败: ${errText(e)}]`);
+      return;
+    }
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/api/ssh/ws?session=${encodeURIComponent(sessionId)}&ticket=${encodeURIComponent(ticket)}`);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+
+    ws.onopen = () => {
+      const msg: ConnectMessage = {
+        type: 'connect',
+        host: host.host,
+        port: host.port,
+        username: host.username,
+        authMethod: host.authMethod,
+        cols: this.term.cols || 80,
+        rows: this.term.rows || 24,
+        term: host.term || 'xterm-256color',
+      };
+      if (host.authMethod === 'password') msg.password = host.password ?? '';
+      else msg.privateKey = host.privateKey ?? '';
+      if (host.fingerprint) msg.expectedFingerprint = host.fingerprint;
+      ws.send(JSON.stringify(msg));
+    };
+
+    ws.onmessage = (ev) => { void this.handleMessage(ev, host); };
+    ws.onerror = () => {
+      if (this.state !== 'ready') this.setState('error', 'WebSocket 连接错误');
+    };
+    ws.onclose = () => {
+      if (this.ws === ws) this.ws = null;
+      if (this.state === 'ready' || this.state === 'connecting' || this.state === 'fingerprint') {
+        this.setState('closed', '连接已断开');
+        this.term.writeln('\r\n[连接已断开]');
+      }
+    };
+    this.term.focus();
+  }
+
+  private async handleMessage(ev: MessageEvent, host: VaultHost): Promise<void> {
+    if (ev.data instanceof ArrayBuffer) {
+      this.term.write(new Uint8Array(ev.data));
+      return;
+    }
+    if (ev.data instanceof Blob) {
+      this.term.write(new Uint8Array(await ev.data.arrayBuffer()));
+      return;
+    }
+    let msg: Record<string, unknown>;
+    try { msg = JSON.parse(String(ev.data)) as Record<string, unknown>; } catch { return; }
+    switch (msg.type) {
+      case 'fingerprint': {
+        const fingerprint = String(msg.fingerprint ?? '');
+        const known = Boolean(msg.known);
+        const mismatch = Boolean(host.fingerprint) && host.fingerprint !== fingerprint;
+        if (known && !mismatch && host.fingerprint === fingerprint) {
+          this.ws?.send(JSON.stringify({ type: 'fingerprint', accept: true }));
+          return;
+        }
+        this.setState('fingerprint');
+        const accept = await this.cb.onFingerprint({
+          fingerprint, hostKeyType: String(msg.hostKeyType ?? ''), known, mismatch,
+        });
+        if (this.ws?.readyState !== WebSocket.OPEN) return;
+        this.ws.send(JSON.stringify({ type: 'fingerprint', accept }));
+        if (accept) {
+          if (host.fingerprint !== fingerprint) this.cb.onFingerprintAccepted(host.id, fingerprint);
+          this.setState('connecting');
+        } else {
+          this.setState('closed', '已拒绝主机指纹');
+          this.term.writeln('\r\n[已拒绝主机指纹，连接取消]');
+        }
+        break;
+      }
+      case 'ready': {
+        this.setState('ready');
+        this.safeFit();
+        if (host.initialCommand?.trim()) {
+          this.ws?.send(new TextEncoder().encode(host.initialCommand.replace(/\n?$/, '\n')));
+        }
+        this.cb.onReady(String(msg.sftpPath ?? ''));
+        this.term.focus();
+        break;
+      }
+      case 'error': {
+        const message = String(msg.message ?? '连接错误');
+        this.setState('error', message);
+        this.term.writeln(`\r\n[错误: ${message}]`);
+        break;
+      }
+      case 'closed': {
+        const message = typeof msg.message === 'string' ? msg.message : '连接已关闭';
+        this.setState('closed', message);
+        this.term.writeln(`\r\n[${message}]`);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  disconnect(silent = false): void {
+    if (this.ws) {
+      try {
+        if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'disconnect' }));
+      } catch { /* ignore */ }
+      const ws = this.ws;
+      this.ws = null;
+      ws.onclose = null;
+      ws.close();
+    }
+    if (!silent && this.state !== 'idle') {
+      this.setState('closed', '已断开');
+      this.term.writeln('\r\n[已断开]');
+    }
+  }
+
+  dispose(): void {
+    this.disconnect(true);
+    this.resizeObs?.disconnect();
+    this.term.dispose();
+  }
+}
