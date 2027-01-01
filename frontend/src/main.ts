@@ -1309,7 +1309,17 @@ async function settingsDialog(focusSection?: string): Promise<void> {
     body.replaceChildren(el('p', { class: 'modal-text warn-text' }, `加载设置失败：${errText(e)}`));
     return;
   }
-  renderSettings(body, info, () => void settingsDialog(), modal.close);
+  // Refresh re-renders this same dialog in place. Opening a fresh dialog
+  // would stack a new modal over the stale one, so closing it would
+  // reveal the old settings underneath.
+  const refresh = async (): Promise<void> => {
+    try {
+      renderSettings(body, await api<SettingsInfo>('/api/settings'), () => void refresh(), modal.close);
+    } catch (e) {
+      toast(`刷新设置失败：${errText(e)}`, 'error');
+    }
+  };
+  renderSettings(body, info, () => void refresh(), modal.close);
   if (focusSection === 'password') {
     body.querySelector('.settings-password')?.scrollIntoView();
   }
