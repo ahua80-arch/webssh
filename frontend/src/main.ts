@@ -984,7 +984,7 @@ function enterMain(): void {
     if (host) {
       state.selectedHostId = host.id;
       renderHosts();
-          if (state.data.settings.autoConnectFromLink) void connectHost(host);
+          if (state.data.settings.autoConnectFromLink || new URLSearchParams(location.search).get('connect') === '1') void connectHost(host);
     }
   }
 }
@@ -1037,7 +1037,7 @@ function hostCard(h: VaultHost): HTMLElement {
       btn('连接', 'btn btn-primary btn-small', (e) => { e.stopPropagation(); void connectHost(h); }),
       btn('新标签', 'btn btn-ghost btn-small', (e) => {
         e.stopPropagation();
-        window.open(`/?host=${encodeURIComponent(h.id)}`, '_blank');
+        window.open(`/?host=${encodeURIComponent(h.id)}&connect=1`, '_blank');
       }),
       btn('编辑', 'btn btn-ghost btn-small', (e) => { e.stopPropagation(); hostForm(h); }),
       btn('删除', 'btn btn-ghost btn-small danger', (e) => { e.stopPropagation(); void deleteHost(h); }),
