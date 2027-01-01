@@ -40,6 +40,11 @@
 }
 * { box-sizing: border-box; }
 html, body, #app { height: 100%; }
+/* App layout is exactly viewport-height with internal scroll areas; a page
+   scrollbar appearing/disappearing changes layout width and makes the whole
+   view jitter, so never let the page itself scroll. */
+html, body { overflow: hidden; }
+.lock-view, .host-list, .modal, .sftp-listwrap { scrollbar-gutter: stable; }
 body {
   margin: 0; background: var(--bg); color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -161,9 +166,13 @@ textarea.key-area { resize: vertical; font-size: 12px; }
 .term-error { color: var(--red); }
 .term-connecting, .term-fingerprint { color: var(--amber); }
 .term-and-sftp { flex: 1; display: flex; min-height: 0; }
-.term-wrap { flex: 1; position: relative; min-width: 0; background: var(--term-bg); }
-.term-container { position: absolute; inset: 0; padding: 6px; }
-.term-container .xterm { height: 100%; }
+.term-wrap { flex: 1; position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--term-bg); }
+/* Padding must be on .xterm, not the container: FitAddon subtracts the
+   .xterm element's padding but not the parent's, so parent padding makes
+   it propose too many cols, the canvas overflows, and the resulting page
+   scrollbar toggling oscillates the layout width (whole-page jitter). */
+.term-container { position: absolute; inset: 0; overflow: hidden; }
+.term-container .xterm { height: 100%; padding: 6px; }
 .editor-host { position: absolute; inset: 0; pointer-events: none; }
 .editor-drawer {
   position: absolute; inset: 0; display: flex; flex-direction: column; pointer-events: auto;

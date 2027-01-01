@@ -37,6 +37,7 @@ export interface TerminalCallbacks {
 
 export class TerminalSession {
   readonly term: Terminal;
+  private container: HTMLElement;
   private fit = new FitAddon();
   private ws: WebSocket | null = null;
   private resizeObs: ResizeObserver | null = null;
@@ -45,6 +46,7 @@ export class TerminalSession {
   state: TermState = 'idle';
 
   constructor(container: HTMLElement, cb: TerminalCallbacks) {
+    this.container = container;
     this.cb = cb;
     this.term = new Terminal({
       cursorBlink: true,
@@ -72,10 +74,15 @@ export class TerminalSession {
   }
 
   private fitQueued = false;
+  private fitHistory: { cols: number; rows: number; w: number; h: number; t: number }[] = [];
   private safeFit(): void {
     // Debounce via rAF and skip no-op resizes: FitAddon resizing the terminal
     // can change the container size, retriggering ResizeObserver in a loop
-    // that makes the whole view jitter.
+    // that makes the whole view jitter. Skipping identical dims is not
+    // enough: proposeDimensions can alternate A-B-A (off by one col/row as a
+    // scrollbar toggles), so also detect returning to a recent size at the
+    // same container size and hold off, retrying after the window expires
+    // in case it was a genuine resize back.
     if (this.fitQueued) return;
     this.fitQueued = true;
     requestAnimationFrame(() => {
@@ -84,7 +91,19 @@ export class TerminalSession {
         const dims = this.fit.proposeDimensions();
         if (!dims) return;
         if (dims.cols === this.term.cols && dims.rows === this.term.rows) return;
+        const rect = this.container.getBoundingClientRect();
+        const now = performance.now();
+        this.fitHistory = this.fitHistory.filter((e) => now - e.t < 1000);
+        const oscillating = this.fitHistory.some((e) =>
+          e.cols === dims.cols && e.rows === dims.rows &&
+          Math.abs(e.w - rect.width) <= 1 && Math.abs(e.h - rect.height) <= 1);
+        if (oscillating) {
+          setTimeout(() => this.safeFit(), 1100);
+          return;
+        }
         this.fit.fit();
+        this.fitHistory.push({ cols: this.term.cols, rows: this.term.rows, w: rect.width, h: rect.height, t: now });
+        if (this.fitHistory.length > 8) this.fitHistory.shift();
       } catch { /* container hidden */ }
     });
   }
