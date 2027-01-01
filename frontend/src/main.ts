@@ -840,7 +840,6 @@ function buildMainView(): void {
     themeToggleButton(),
     btn('设置', 'btn btn-small', () => void settingsDialog()),
     btn('锁定', 'btn btn-small', () => void lockAndLogout('manual')),
-    btn('退出登录', 'btn btn-small', () => void logout()),
   );
 
   mainView.append(header, bannerEl,
@@ -980,10 +979,6 @@ function enterMain(): void {
   }
 }
 
-async function logout(): Promise<void> {
-  if (!(await confirmDialog('退出登录', '退出后需要重新登录解锁（Passkey 直接登录，或主密码 + TOTP），终端连接将断开。'))) return;
-  await lockAndLogout('logout');
-}
 
 // ---------- Host list ----------
 
@@ -1520,8 +1515,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
       savePrefs),
     settingsSection('会话',
       el('div', { class: 'row-gap' },
-        btn('立即锁定', 'btn btn-small', () => { close(); void lockAndLogout('manual'); }),
-        btn('退出登录', 'btn btn-small btn-danger', () => { close(); void logout(); }))),
+        btn('立即锁定', 'btn btn-small', () => { close(); void lockAndLogout('manual'); }))),
     settingsSection('审计日志', loadAudit, auditArea),
   );
 }
