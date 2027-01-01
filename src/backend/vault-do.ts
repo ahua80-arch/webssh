@@ -63,6 +63,11 @@ const MAX_VAULT_BODY_BYTES = MAX_VAULT_BLOB_BYTES + 128 * 1024;
 const SETUP_TTL_MS = 15 * 60 * 1000;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const AUDIT_KEEP = 200;
+/** The vault blob is only handed out shortly after the second factor
+ *  succeeded (session creation). A leftover/restored session cookie alone
+ *  can therefore never fetch the blob and unlock with just the master
+ *  password; locking also deletes the session outright. */
+const VAULT_FETCH_FRESH_MS = 15 * 60 * 1000;
 const GENERIC_LOGIN_ERROR = '验证失败，请重试';
 
 class HttpError extends Error {
@@ -458,18 +463,28 @@ export class VaultDO {
   // ---------- sessions ----------
 
   private async sessionFromRequest(request: Request): Promise<boolean> {
+    return (await this.sessionRowFromRequest(request)) !== null;
+  }
+
+  /** Session row, or null. created_at is when the second factor succeeded
+   *  (every login path creates the session only after TOTP / recovery /
+   *  Passkey verification), so it doubles as the second-factor timestamp. */
+  private async sessionRowFromRequest(
+    request: Request,
+  ): Promise<{ created_at: number; expires_at: number } | null> {
     const token = parseSessionCookie(request.headers.get('Cookie'));
-    if (!token) return false;
+    if (!token) return null;
     const hash = await sessionTokenHash(token);
     const rows = this.sql
-      .exec<{ expires_at: number }>('SELECT expires_at FROM sessions WHERE token_hash = ?', hash)
+      .exec<{ created_at: number; expires_at: number }>(
+        'SELECT created_at, expires_at FROM sessions WHERE token_hash = ?', hash)
       .toArray();
-    if (rows.length === 0) return false;
+    if (rows.length === 0) return null;
     if (rows[0].expires_at <= Date.now()) {
       this.sql.exec('DELETE FROM sessions WHERE token_hash = ?', hash);
-      return false;
+      return null;
     }
-    return true;
+    return rows[0];
   }
 
   private async createSession(ip: string): Promise<string> {
@@ -884,13 +899,10 @@ export class VaultDO {
       if (!this.consumeChallenge(challenge, 'setup-passkey', setup.setup_id_hash)) {
         throw new Error('challenge not recognized');
       }
-      if (!this.prfEnabledOf(body.credential)) {
-        return errorResponse(
-          400,
-          'prf_unsupported',
-          '当前 Passkey 保管方不支持 PRF 直接登录，可换用支持 PRF 的钥匙串/密码管理器，或使用主密码 + TOTP',
-        );
-      }
+      // No PRF is fine: the passkey is stored as a second-factor passkey
+      // (master password + Passkey login). Only PRF passkeys additionally
+      // get a wrapped vault key at finish time for direct login.
+      const prfEnabled = this.prfEnabledOf(body.credential);
       const result = await verifyAttestation({
         credential: body.credential,
         expectedChallenge: challenge,
@@ -911,7 +923,7 @@ export class VaultDO {
         'UPDATE setup_state SET pending_passkey = ? WHERE id = 1',
         JSON.stringify(next),
       );
-      return jsonResponse({ ok: true });
+      return jsonResponse({ ok: true, prfEnabled });
     } catch {
       this.noteFailure(attemptKey);
       return errorResponse(400, 'passkey_verification_failed', GENERIC_LOGIN_ERROR);
@@ -1080,13 +1092,17 @@ export class VaultDO {
   }
 
   private async loginPasskeyOptions(request: Request): Promise<Response> {
-    await this.readJsonBody(request);
-    const challenge = this.createChallenge('login-passkey');
-    // Only PRF passkeys can log in directly; legacy passkeys are not
-    // offered (there is no passkey-as-second-factor path any more).
-    // Salts are not secret, so they can ride along in evalByCredential.
-    const direct = this.directPasskeys();
-    const allowCredentials = direct.map((passkey) => {
+    const body = await this.readJsonBody(request);
+    // Two modes share the assertion machinery:
+    //  - direct: only PRF passkeys, evalByCredential salts, assertion also
+    //    unlocks the vault (no master password / TOTP).
+    //  - second: every registered passkey, plain assertion as the second
+    //    factor next to the master password (Bitwarden etc. need no PRF).
+    const mode = body.mode === 'second' ? 'second' : 'direct';
+    const challenge = this.createChallenge(
+      mode === 'second' ? 'login-passkey-second' : 'login-passkey');
+    const candidates = mode === 'second' ? this.passkeys() : this.directPasskeys();
+    const allowCredentials = candidates.map((passkey) => {
       const entry: Record<string, unknown> = {
         type: 'public-key',
         id: passkey.credential_id,
@@ -1095,22 +1111,24 @@ export class VaultDO {
       if (transports.length > 0) entry.transports = transports;
       return entry;
     });
-    const evalByCredential: Record<string, { first: string }> = {};
-    for (const passkey of direct) {
-      evalByCredential[passkey.credential_id] = {
-        first: bytesToBase64Url(base64ToBytes(passkey.prf_salt as string)),
-      };
+    const publicKey: Record<string, unknown> = {
+      challenge,
+      rpId: new URL(request.url).hostname,
+      allowCredentials,
+      userVerification: 'required',
+      timeout: CHALLENGE_TTL_MS,
+    };
+    if (mode === 'direct') {
+      // Salts are not secret, so they can ride along in evalByCredential.
+      const evalByCredential: Record<string, { first: string }> = {};
+      for (const passkey of candidates) {
+        evalByCredential[passkey.credential_id] = {
+          first: bytesToBase64Url(base64ToBytes(passkey.prf_salt as string)),
+        };
+      }
+      publicKey.extensions = { prf: { evalByCredential } };
     }
-    return jsonResponse({
-      publicKey: {
-        challenge,
-        rpId: new URL(request.url).hostname,
-        allowCredentials,
-        userVerification: 'required',
-        timeout: CHALLENGE_TTL_MS,
-        extensions: { prf: { evalByCredential } },
-      },
-    });
+    return jsonResponse({ publicKey });
   }
 
   private async loginPasskeyVerify(request: Request): Promise<Response> {
@@ -1119,9 +1137,11 @@ export class VaultDO {
     const limited = this.rateLimitResponse(attemptKey);
     if (limited) return limited;
     const body = await this.readJsonBody(request);
+    const mode = body.mode === 'second' ? 'second' : 'direct';
     try {
       const challenge = credentialChallenge(body.credential);
-      if (!this.consumeChallenge(challenge, 'login-passkey')) {
+      if (!this.consumeChallenge(
+        challenge, mode === 'second' ? 'login-passkey-second' : 'login-passkey')) {
         throw new Error('challenge not recognized');
       }
       const credentialId = credentialIdOf(body.credential);
@@ -1130,7 +1150,7 @@ export class VaultDO {
         .toArray();
       if (rows.length === 0) throw new Error('unknown credential');
       const passkey = rows[0];
-      if (!passkey.prf_salt || !passkey.prf_wrapped_key) {
+      if (mode === 'direct' && (!passkey.prf_salt || !passkey.prf_wrapped_key)) {
         throw new Error('passkey has no PRF direct login');
       }
       const result = await verifyAssertion({
@@ -1150,29 +1170,45 @@ export class VaultDO {
         passkey.id,
       );
       this.clearFailures(attemptKey);
-      this.audit('login_passkey', ip, `prf ${passkey.id}`);
       const cookie = await this.createSession(ip);
-      const wrapped = JSON.parse(passkey.prf_wrapped_key) as { iv: string; data: string };
+      if (mode === 'second') {
+        this.audit('login_passkey', ip, `second_factor ${passkey.id}`);
+        return jsonResponse({ ok: true }, 200, { 'Set-Cookie': cookie });
+      }
+      this.audit('login_passkey', ip, `prf ${passkey.id}`);
+      const wrapped = JSON.parse(passkey.prf_wrapped_key as string) as { iv: string; data: string };
       const prfWrappedKey: PrfWrappedKey = {
-        salt: passkey.prf_salt,
+        salt: passkey.prf_salt as string,
         iv: wrapped.iv,
         data: wrapped.data,
       };
       return jsonResponse({ ok: true, prfWrappedKey }, 200, { 'Set-Cookie': cookie });
     } catch {
       this.noteFailure(attemptKey);
-      this.audit('login_failed', ip, 'passkey');
+      this.audit('login_failed', ip, mode === 'second' ? 'passkey_second' : 'passkey');
       return errorResponse(401, 'invalid_credentials', GENERIC_LOGIN_ERROR);
     }
   }
 
   private async logout(request: Request): Promise<Response> {
     const ip = this.clientIp(request);
+    // Locking is logging out; the client says why so the audit log can
+    // tell a manual/idle lock from an explicit logout or a stale session.
+    let reason = 'logout';
+    try {
+      const body = await this.readJsonBody(request);
+      if (typeof body.reason === 'string'
+        && ['manual', 'idle', 'logout', 'stale_session'].includes(body.reason)) {
+        reason = body.reason;
+      }
+    } catch { /* reason is optional */ }
     const token = parseSessionCookie(request.headers.get('Cookie'));
     if (token) {
       const hash = await sessionTokenHash(token);
       const deleted = this.sql.exec('DELETE FROM sessions WHERE token_hash = ?', hash);
-      if (deleted.rowsWritten > 0) this.audit('logout', ip);
+      if (deleted.rowsWritten > 0) {
+        this.audit(reason === 'logout' ? 'logout' : 'lock', ip, reason);
+      }
     }
     return jsonResponse({ ok: true }, 200, { 'Set-Cookie': buildClearSessionCookie() });
   }
@@ -1180,7 +1216,16 @@ export class VaultDO {
   // ---------- vault ----------
 
   private async vaultGet(request: Request): Promise<Response> {
-    if (!(await this.sessionFromRequest(request))) return this.unauthorized();
+    const session = await this.sessionRowFromRequest(request);
+    if (!session) return this.unauthorized();
+    if (Date.now() - session.created_at > VAULT_FETCH_FRESH_MS) {
+      // Leftover session without a fresh second factor: refuse the blob
+      // server-side so master-password-only unlock is impossible even if
+      // the client UI is bypassed. A full re-login creates a fresh session.
+      this.audit('vault_fetch_stale_session', this.clientIp(request));
+      return errorResponse(403, 'fresh_login_required',
+        '登录已过期，请重新登录（主密码 + TOTP，或 Passkey 直接登录）');
+    }
     const account = this.account();
     if (!account || !account.vault_blob) {
       return errorResponse(404, 'vault_not_found', '保险库不存在');
@@ -1280,14 +1325,11 @@ export class VaultDO {
       if (!this.consumeChallenge(challenge, 'settings-passkey')) {
         throw new Error('challenge not recognized');
       }
-      if (!this.prfEnabledOf(body.credential)) {
-        return errorResponse(
-          400,
-          'prf_unsupported',
-          '当前 Passkey 保管方不支持 PRF 直接登录，可换用支持 PRF 的钥匙串/密码管理器，或使用主密码 + TOTP',
-        );
-      }
-      const prf = this.validatePrfWrappedKey(body.prf);
+      // The PRF wrap is optional: without it (provider has no PRF) the
+      // passkey is stored as a second-factor passkey instead of rejected.
+      const prf = body.prf === undefined || body.prf === null
+        ? null
+        : this.validatePrfWrappedKey(body.prf);
       const result = await verifyAttestation({
         credential: body.credential,
         expectedChallenge: challenge,
@@ -1295,12 +1337,24 @@ export class VaultDO {
         rpId: new URL(request.url).hostname,
       });
       const existing = this.sql
-        .exec<{ id: string }>(
-          'SELECT id FROM passkeys WHERE credential_id = ?',
+        .exec<PasskeyRow>(
+          'SELECT * FROM passkeys WHERE credential_id = ?',
           result.credentialId,
         )
         .toArray();
       if (existing.length > 0) {
+        // Same credential re-registered with a PRF wrap upgrades the
+        // existing second-factor row to direct login in place.
+        if (prf && !(existing[0].prf_salt && existing[0].prf_wrapped_key)) {
+          this.sql.exec(
+            'UPDATE passkeys SET prf_salt = ?, prf_wrapped_key = ? WHERE id = ?',
+            prf.salt,
+            JSON.stringify({ iv: prf.iv, data: prf.data }),
+            existing[0].id,
+          );
+          this.audit('passkey_add', ip, `${existing[0].id} direct_upgrade`);
+          return jsonResponse({ ok: true, id: existing[0].id, directLogin: true });
+        }
         return errorResponse(409, 'passkey_already_registered', '该 Passkey 已注册');
       }
       const name =
@@ -1318,11 +1372,11 @@ export class VaultDO {
         result.signCount,
         JSON.stringify(this.transportsOf(body.credential)),
         Date.now(),
-        prf.salt,
-        JSON.stringify({ iv: prf.iv, data: prf.data }),
+        prf ? prf.salt : null,
+        prf ? JSON.stringify({ iv: prf.iv, data: prf.data }) : null,
       );
-      this.audit('passkey_add', ip, id);
-      return jsonResponse({ ok: true, id });
+      this.audit('passkey_add', ip, prf ? `${id} direct` : `${id} second_factor`);
+      return jsonResponse({ ok: true, id, directLogin: prf !== null });
     } catch (error) {
       if (error instanceof HttpError) throw error;
       return errorResponse(400, 'passkey_verification_failed', GENERIC_LOGIN_ERROR);
@@ -1340,17 +1394,15 @@ export class VaultDO {
     const all = this.passkeys();
     const target = all.find((p) => p.id === body.id);
     if (!target) return errorResponse(404, 'passkey_not_found', 'Passkey 不存在');
-    const targetDirect = target.prf_salt !== null && target.prf_wrapped_key !== null;
     if (
-      targetDirect &&
-      this.directPasskeys().length - 1 === 0 &&
+      all.length - 1 === 0 &&
       account &&
       account.totp_enabled !== 1
     ) {
       return errorResponse(
         409,
         'last_authenticator',
-        'TOTP 已禁用，不能删除最后一个可直接登录的 Passkey',
+        'TOTP 已禁用，不能删除最后一个 Passkey',
       );
     }
     this.sql.exec('DELETE FROM passkeys WHERE id = ?', target.id);
@@ -1411,11 +1463,11 @@ export class VaultDO {
     const remaining = this.sql
       .exec<{ n: number }>('SELECT COUNT(*) AS n FROM recovery_codes WHERE used_at IS NULL')
       .toArray()[0].n;
-    if (this.directPasskeys().length < 1 || remaining < 1) {
+    if (this.passkeys().length < 1 || remaining < 1) {
       return errorResponse(
         409,
         'cannot_disable_totp',
-        '禁用 TOTP 需要至少一个已启用直接登录的 Passkey 和未用完的恢复码',
+        '禁用 TOTP 需要至少一个 Passkey（直接登录或二验均可）和未用完的恢复码',
       );
     }
     this.sql.exec(

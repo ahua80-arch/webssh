@@ -47,9 +47,10 @@ export interface VaultData {
 // own: the authenticator derives a secret from a per-credential salt, the
 // browser HKDF-derives a KEK from that PRF output and AES-256-GCM-wraps
 // the vault key. The server only stores the salt (not a secret) and the
-// wrapped key; it can never unwrap it. Passkeys registered before PRF
-// support have no wrapped copy and cannot log in until re-registered
-// ("启用直接登录" in settings).
+// wrapped key; it can never unwrap it. Passkeys whose provider has no PRF
+// (e.g. Bitwarden) have no wrapped copy: they cannot log in directly, but
+// work as the second factor next to the master password (plain WebAuthn
+// assertion, no PRF needed).
 export interface PrfWrappedKey {
   salt: string; // base64, PRF eval input (not secret)
   iv: string; // base64
@@ -57,27 +58,33 @@ export interface PrfWrappedKey {
 }
 
 // ---------- Auth API ----------
-// Login has exactly two paths:
+// Login paths:
 //   1. Passkey direct login (PRF): assertion unlocks the vault, no master
 //      password / TOTP.
-//   2. Master password (or recovery key) + TOTP; when TOTP is disabled a
-//      one-time recovery code replaces the TOTP code.
+//   2. Master password (or recovery key) + second factor, one of:
+//      Passkey assertion (any registered passkey), TOTP, or a one-time
+//      recovery code. When TOTP is disabled only Passkey / recovery code
+//      remain. Master password alone never unlocks; locking logs out.
 // GET  /api/auth/status -> AuthStatus
 // POST /api/setup/start {setupToken?} -> {setupId, totpSecret, otpauthUrl}
 // POST /api/setup/passkey/options {setupId} -> {publicKey: PublicKeyCredentialCreationOptionsJSON}
-// POST /api/setup/passkey/verify {setupId, credential} -> {ok:true}  (PRF required)
+// POST /api/setup/passkey/verify {setupId, credential} -> {ok:true, prfEnabled:boolean}
+//   (no PRF = stored as second-factor passkey)
 // POST /api/setup/finish {setupId, totpCode, vault: VaultBlob, recoveryCodeHashes: string[],
 //                         prfWraps?: {credentialId: string, prf: PrfWrappedKey}[]} -> {ok:true} + session cookie
 // POST /api/auth/totp {code} -> {ok:true} + cookie
 // POST /api/auth/recovery {code} -> {ok:true} + cookie
-// POST /api/auth/passkey/options {} -> {publicKey: ...}  (only PRF passkeys, evalByCredential salts)
-// POST /api/auth/passkey/verify {credential} -> {ok:true, prfWrappedKey: PrfWrappedKey} + cookie
-// POST /api/auth/logout -> {ok:true}
+// POST /api/auth/passkey/options {mode:'direct'|'second'} -> {publicKey: ...}
+//   direct: only PRF passkeys + evalByCredential salts; second: all passkeys, plain assertion
+// POST /api/auth/passkey/verify {credential, mode} -> direct: {ok:true, prfWrappedKey} + cookie;
+//   second: {ok:true} + cookie
+// POST /api/auth/logout {reason?:'manual'|'idle'|'logout'|'stale_session'} -> {ok:true} (lock = logout)
 // GET  /api/vault -> {version:number, blob:VaultBlob}
 // PUT  /api/vault {version:number, blob:VaultBlob} -> {version:number} | 409 {error:'version_conflict', version}
 // Settings (auth required):
 // GET  /api/settings -> SettingsInfo
-// POST /api/settings/passkey/options {replaceId?} / POST /api/settings/passkey/verify {credential, name?, prf: PrfWrappedKey}
+// POST /api/settings/passkey/options {replaceId?} / POST /api/settings/passkey/verify {credential, name?, prf?: PrfWrappedKey}
+//   (no prf = second-factor passkey; prf on an existing credential upgrades it to direct login)
 // POST /api/settings/passkey/delete {id}
 // POST /api/settings/totp/reset/start {} -> {totpSecret, otpauthUrl}
 // POST /api/settings/totp/reset/finish {code}

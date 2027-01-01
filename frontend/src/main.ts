@@ -6,7 +6,7 @@ import QRCode from 'qrcode';
 import type { AuthStatus, SettingsInfo, VaultBlob, VaultData, VaultHost } from '../../src/shared/protocol';
 import {
   api, apiPut, errText, ApiError, passkeySupported, registerPasskey,
-  authenticatePasskeyDirect, getPrfOutput, PrfUnsupportedError, PRF_UNSUPPORTED_MESSAGE,
+  authenticatePasskeyDirect, authenticatePasskeySecond, getPrfOutput, PrfUnsupportedError, PRF_UNSUPPORTED_MESSAGE,
 } from './api';
 import {
   createVault, encryptVaultData, rewrapForNewPassword, unlockWithPassword, unlockWithRecoveryKey,
@@ -179,12 +179,12 @@ channel?.addEventListener('message', (ev: MessageEvent) => {
     bcWaiter(msg);
   } else if (msg.type === 'activity' && state.data) {
     resetIdleTimer();
-  } else if (msg.type === 'lock' && state.data) {
-    lockVault(false);
-  } else if (msg.type === 'logout') {
-    state.authenticated = false;
-    if (state.data) lockVault(false);
-    void refreshStatusAndRender();
+  } else if (msg.type === 'lock' || msg.type === 'logout') {
+    // Locking is logging out: the originating tab already invalidated the
+    // server session. Every other tab drops its unlocked state and shows
+    // the full login form (master password alone never unlocks).
+    clearUnlockedState();
+    renderUnlock();
   } else if (msg.type === 'update' && state.data) {
     const version = Number(msg.version ?? 0);
     if (version > state.version) {
@@ -264,6 +264,11 @@ async function reloadVault(): Promise<void> {
     renderHosts();
     toast('已重新加载保险库', 'success');
   } catch (e) {
+    if (e instanceof ApiError && e.code === 'fresh_login_required') {
+      toast('登录已过期，请重新登录', 'error');
+      await lockAndLogout('stale_session');
+      return;
+    }
     toast(`重新加载失败：${errText(e)}`, 'error');
   }
 }
@@ -276,8 +281,8 @@ function resetIdleTimer(): void {
   const minutes = state.data?.settings.idleLockMinutes ?? 0;
   if (!state.data || !minutes || minutes <= 0) return;
   idleTimer = window.setTimeout(() => {
-    toast('因空闲已自动锁定（终端连接保持）');
-    lockVault(true);
+    toast('因空闲已自动锁定并退出登录（终端连接已断开）');
+    void lockAndLogout('idle');
   }, minutes * 60_000);
 }
 let lastActivityPost = 0;
@@ -292,26 +297,34 @@ for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
   }, { passive: true });
 }
 
-function lockVault(broadcast: boolean): void {
+type LockReason = 'manual' | 'idle' | 'logout' | 'stale_session';
+
+/** Drop every unlocked secret and show the full login form. Local only:
+ *  callers that own the session must also invalidate it server-side. */
+function clearUnlockedState(): void {
+  terminal?.disconnect(true);
+  sftpPanel?.detach();
   state.data = null;
   state.blob = null;
   state.vaultKeyRaw = null;
   state.recoveryUnlocked = false;
+  state.authenticated = false;
+  if (state.status) state.status.authenticated = false;
   window.clearTimeout(idleTimer);
-  if (broadcast) channel?.postMessage({ type: 'lock' });
   mainView.classList.add('hidden');
   lockView.classList.remove('hidden');
   if (hostListEl) hostListEl.replaceChildren();
-  renderUnlock();
 }
 
-async function refreshStatusAndRender(): Promise<void> {
-  try {
-    state.status = await api<AuthStatus>('/api/auth/status');
-    state.authenticated = state.status.authenticated;
-  } catch { /* keep previous */ }
-  if (state.status && !state.status.initialized) renderSetup();
-  else renderUnlock();
+/** Locking IS logging out (user decision): the server session is deleted,
+ *  so the next unlock always needs a full login — Passkey direct login, or
+ *  master password / recovery key + TOTP (or recovery code). Master
+ *  password alone never unlocks, not even with a leftover session cookie. */
+async function lockAndLogout(reason: LockReason): Promise<void> {
+  clearUnlockedState();
+  channel?.postMessage({ type: 'logout' });
+  renderUnlock();
+  try { await api('/api/auth/logout', { reason }); } catch { /* already locked locally */ }
 }
 
 function lockCard(title: string, subtitle: string): { card: HTMLElement; body: HTMLElement } {
@@ -340,27 +353,21 @@ function renderUnlock(): void {
   const directCount = status?.passkeyDirectCount ?? 0;
   const legacyCount = (status?.passkeyCount ?? 0) - directCount;
   const { body } = lockCard('WebSSH', state.authenticated
-    ? '输入主密码解锁保险库，或用 Passkey 直接解锁'
-    : '用 Passkey 直接登录，或用主密码 + TOTP 登录');
+    ? '已通过验证，输入主密码解锁保险库'
+    : '用 Passkey 直接登录，或用主密码 + 第二重验证登录');
   const err = errorLine();
 
   if (status && !status.authSecretConfigured) {
     body.append(el('div', { class: 'form-warn' }, '警告：服务器未配置 AUTH_SECRET，登录会话安全性降低。'));
   }
 
-  // --- Path 1: Passkey direct login (PRF) ---
+  // --- Path 1: Passkey direct login (PRF only) ---
   const passkeyBtn = btn('使用 Passkey 直接登录', 'btn btn-primary btn-block', () => void submitPasskey());
-  if (!passkeySupported()) {
-    passkeyBtn.disabled = true;
-    body.append(passkeyBtn,
-      el('p', { class: 'field-hint' }, '当前浏览器不支持 Passkey，请用主密码 + TOTP 登录。'));
-  } else if (directCount > 0) {
+  if (directCount > 0 && passkeySupported()) {
     body.append(passkeyBtn);
-  } else if (legacyCount > 0) {
-    passkeyBtn.disabled = true;
-    body.append(passkeyBtn,
-      el('p', { class: 'field-hint' },
-        '已注册的 Passkey 尚未启用直接登录。请先用主密码 + TOTP 登录，再到设置里点「启用直接登录」。'));
+  } else if (legacyCount > 0 && passkeySupported()) {
+    body.append(el('p', { class: 'field-hint' },
+      '已注册的 Passkey 可作第二重验证（主密码 + Passkey 登录）；直接登录需保管方支持 PRF，可在设置中启用。'));
   }
 
   body.append(el('div', { class: 'login-divider' }, '或用主密码登录'));
@@ -379,31 +386,44 @@ function renderUnlock(): void {
   });
   body.append(field('主密码 / 恢复密钥', el('span', { class: 'stack' }, masterInput, recoveryKeyInput)), toggleRecovery);
 
-  let method: 'totp' | 'recovery' = status?.totpEnabled ? 'totp' : 'recovery';
+  const passkeySecondAvailable = (status?.passkeyCount ?? 0) > 0 && passkeySupported();
+  let method: 'passkey' | 'totp' | 'recovery' = passkeySecondAvailable
+    ? 'passkey'
+    : status?.totpEnabled ? 'totp' : 'recovery';
   const totpInput = textInput({ inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '6 位验证码', maxlength: '6' });
   const recoveryInput = textInput({ placeholder: 'XXXX-XXXX-XXXX' });
   if (!state.authenticated) {
+    const panes: Record<string, HTMLElement> = {};
+    const tabDefs: [typeof method, string][] = [];
+    if (passkeySecondAvailable) {
+      panes.passkey = el('p', { class: 'field-hint' },
+        '点「登录并解锁」后将弹出 Passkey 验证（在 Bitwarden / 钥匙串中确认）。');
+      tabDefs.push(['passkey', 'Passkey']);
+    }
     if (status?.totpEnabled) {
-      const panes: Record<string, HTMLElement> = {
-        totp: field('TOTP 验证码', totpInput),
-        recovery: field('恢复码（使用后失效）', recoveryInput),
-      };
-      const tabs = el('div', { class: 'tabs' });
-      for (const [m, label] of [['totp', 'TOTP'], ['recovery', '恢复码']] as const) {
-        const t = btn(label, `tab${m === method ? ' active' : ''}`, () => {
-          method = m;
-          tabs.querySelectorAll('.tab').forEach((x) => x.classList.remove('active'));
-          t.classList.add('active');
-          for (const [k, pane] of Object.entries(panes)) pane.classList.toggle('hidden', k !== m);
-        });
-        tabs.append(t);
-      }
-      body.append(el('div', { class: 'field-label' }, '第二重验证'), tabs, panes.totp, panes.recovery);
-      panes.recovery.classList.add('hidden');
-    } else {
-      body.append(
-        el('p', { class: 'field-hint' }, 'TOTP 已禁用：主密码登录需配合一次性恢复码，或改用 Passkey 直接登录。'),
-        field('恢复码（使用后失效）', recoveryInput));
+      panes.totp = field('TOTP 验证码', totpInput);
+      tabDefs.push(['totp', 'TOTP']);
+    }
+    panes.recovery = field('恢复码（使用后失效）', recoveryInput);
+    tabDefs.push(['recovery', '恢复码']);
+    const tabs = el('div', { class: 'tabs' });
+    for (const [m, label] of tabDefs) {
+      const t = btn(label, `tab${m === method ? ' active' : ''}`, () => {
+        method = m;
+        tabs.querySelectorAll('.tab').forEach((x) => x.classList.remove('active'));
+        t.classList.add('active');
+        for (const [k, pane] of Object.entries(panes)) pane.classList.toggle('hidden', k !== m);
+      });
+      tabs.append(t);
+    }
+    body.append(el('div', { class: 'field-label' }, '第二重验证'), tabs,
+      ...tabDefs.map(([m]) => panes[m]));
+    for (const [k, pane] of Object.entries(panes)) {
+      pane.classList.toggle('hidden', k !== method);
+    }
+    if (!status?.totpEnabled) {
+      body.append(el('p', { class: 'field-hint' },
+        'TOTP 已禁用：第二重验证可用 Passkey 或一次性恢复码。'));
     }
   }
 
@@ -418,6 +438,15 @@ function renderUnlock(): void {
     try {
       return await api<{ version: number; blob: VaultBlob }>('/api/vault');
     } catch (e) {
+      if (e instanceof ApiError && e.code === 'fresh_login_required') {
+        await lockAndLogout('stale_session');
+        const newErr = lockView.querySelector('.form-error');
+        if (newErr) {
+          newErr.textContent = '登录已过期，请重新登录（主密码 + TOTP，或 Passkey 直接登录）';
+          newErr.classList.remove('hidden');
+        }
+        return null;
+      }
       err.show(`读取保险库失败：${errText(e)}`);
       return null;
     }
@@ -454,8 +483,9 @@ function renderUnlock(): void {
       state.recoveryUnlocked = false;
       enterMain();
     } catch (e) {
-      if (e instanceof PrfUnsupportedError) err.show(PRF_UNSUPPORTED_MESSAGE);
-      else err.show(`Passkey 登录失败：${errText(e, '已取消或验证失败')}`);
+      if (e instanceof PrfUnsupportedError) {
+        err.show('当前浏览器/保管方未给出 PRF，无法直接登录；可改用主密码 + Passkey 二验登录。');
+      } else err.show(`Passkey 登录失败：${errText(e, '已取消或验证失败')}`);
     } finally {
       passkeyBtn.disabled = false;
       unlockBtn.disabled = false;
@@ -469,7 +499,9 @@ function renderUnlock(): void {
     try {
       if (!state.authenticated) {
         try {
-          if (method === 'totp') {
+          if (method === 'passkey') {
+            await authenticatePasskeySecond();
+          } else if (method === 'totp') {
             if (!totpInput.value.trim()) { err.show('请输入 TOTP 验证码'); return; }
             await api('/api/auth/totp', { code: totpInput.value.trim() });
           } else {
@@ -477,7 +509,9 @@ function renderUnlock(): void {
             await api('/api/auth/recovery', { code: normalizeCode(recoveryInput.value) });
           }
         } catch (e) {
-          err.show(`验证失败：${errText(e, '验证码不正确或已过期')}`);
+          err.show(method === 'passkey'
+            ? `Passkey 二验失败：${errText(e, '已取消或验证未通过')}（主密码尚未校验）`
+            : `验证失败：${errText(e, '验证码不正确或已过期')}`);
           return;
         }
         state.authenticated = true;
@@ -639,8 +673,8 @@ function renderSetup(): void {
   function stepPasskey(): void {
     const statusLine = el('p', { class: 'modal-text' },
       passkeyDone
-        ? 'Passkey 已注册，可直接登录解锁保险库。'
-        : '可选：注册 Passkey 后可直接登录解锁（不用输主密码和 TOTP）。Passkey 可保存在钥匙串或密码管理器中同步使用，但保管方需支持 PRF。');
+        ? 'Passkey 已注册。'
+        : '可选：注册 Passkey 后可代替 TOTP 作第二重验证（主密码 + Passkey 登录）；保管方支持 PRF 时还能直接登录解锁（不用输主密码）。Passkey 可保存在钥匙串或密码管理器中同步使用。');
     const nextBtn = btn(passkeyDone ? '下一步' : '跳过',
       passkeyDone ? 'btn btn-primary' : 'btn', () => showStep(4));
     const regBtn = btn('注册 Passkey', 'btn btn-block', async () => {
@@ -653,9 +687,10 @@ function renderSetup(): void {
           created = await createVault(masterPassword, { hosts: [], settings: { ...DEFAULT_SETTINGS } });
         }
         const vaultKeyRaw = created.vaultKeyRaw;
-        await registerPasskey(
+        const registered = await registerPasskey(
           '/api/setup/passkey/options', '/api/setup/passkey/verify', { setupId }, undefined,
-          async (credentialId) => {
+          async (credentialId, prfEnabled) => {
+            if (!prfEnabled) return {};
             const salt = newPrfSalt();
             const prfOutput = await getPrfOutput(credentialId, salt);
             const prf = await wrapVaultKeyWithPrf(prfOutput, salt, credentialId, vaultKeyRaw);
@@ -664,13 +699,14 @@ function renderSetup(): void {
             return {};
           });
         passkeyDone = true;
-        statusLine.textContent = 'Passkey 已注册，可直接登录解锁保险库。';
+        statusLine.textContent = registered.prfEnabled
+          ? 'Passkey 已注册，可直接登录解锁保险库。'
+          : PRF_UNSUPPORTED_MESSAGE;
         nextBtn.textContent = '下一步';
         nextBtn.className = 'btn btn-primary';
         toast('Passkey 注册成功', 'success');
       } catch (e) {
-        if (e instanceof PrfUnsupportedError) err.show(PRF_UNSUPPORTED_MESSAGE);
-        else err.show(`Passkey 注册失败：${errText(e, '已取消或不受支持')}`);
+        err.show(`Passkey 注册失败：${errText(e, '已取消或不受支持')}`);
       } finally { regBtn.disabled = false; }
     });
     if (!passkeySupported()) {
@@ -805,7 +841,7 @@ function buildMainView(): void {
     el('span', { class: 'spacer' }),
     themeToggleButton(),
     btn('设置', 'btn btn-small', () => void settingsDialog()),
-    btn('锁定', 'btn btn-small', () => lockVault(true)),
+    btn('锁定', 'btn btn-small', () => void lockAndLogout('manual')),
     btn('退出登录', 'btn btn-small', () => void logout()),
   );
 
@@ -920,13 +956,7 @@ function enterMain(): void {
 
 async function logout(): Promise<void> {
   if (!(await confirmDialog('退出登录', '退出后需要重新登录解锁（Passkey 直接登录，或主密码 + TOTP），终端连接将断开。'))) return;
-  terminal?.disconnect(true);
-  sftpPanel?.detach();
-  try { await api('/api/auth/logout', {}); } catch { /* still lock locally */ }
-  state.authenticated = false;
-  channel?.postMessage({ type: 'logout' });
-  lockVault(false);
-  void refreshStatusAndRender();
+  await lockAndLogout('logout');
 }
 
 // ---------- Host list ----------
@@ -1257,13 +1287,16 @@ function settingsSection(title: string, ...children: (HTMLElement | null)[]): HT
 
 function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => void, close: () => void): void {
   // Passkeys
-  async function registerDirectPasskey(name?: string, replaceId?: string): Promise<void> {
+  async function registerDirectPasskey(
+    name?: string, replaceId?: string,
+  ): Promise<{ prfEnabled: boolean }> {
     if (!state.vaultKeyRaw) throw new Error('vault_locked');
     const vaultKeyRaw = state.vaultKeyRaw;
-    await registerPasskey(
+    return registerPasskey(
       '/api/settings/passkey/options', '/api/settings/passkey/verify',
       replaceId ? { replaceId } : {}, name,
-      async (credentialId) => {
+      async (credentialId, prfEnabled) => {
+        if (!prfEnabled) return {};
         const salt = newPrfSalt();
         const prfOutput = await getPrfOutput(credentialId, salt);
         const prf = await wrapVaultKeyWithPrf(prfOutput, salt, credentialId, vaultKeyRaw);
@@ -1275,15 +1308,20 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
     el('span', {}, p.name || 'Passkey'),
     p.directLogin
       ? el('span', { class: 'badge badge-ok' }, '可直接登录')
-      : el('span', { class: 'badge badge-warn' }, '未启用直接登录'),
+      : el('span', { class: 'badge' }, '可作二验'),
     el('span', { class: 'muted' }, `创建 ${fmtTs(p.createdAt, true)}${p.lastUsedAt ? `，上次使用 ${fmtTs(p.lastUsedAt, true)}` : ''}`),
     el('span', { class: 'spacer' }),
     p.directLogin ? null : btn('启用直接登录', 'btn btn-small', async () => {
       try {
-        await registerDirectPasskey(p.name || undefined, p.id);
+        const registered = await registerDirectPasskey(p.name || undefined, p.id);
+        if (!registered.prfEnabled) {
+          toast(PRF_UNSUPPORTED_MESSAGE, 'error');
+          refresh();
+          return;
+        }
         toast('已启用 Passkey 直接登录', 'success');
         if (await confirmDialog('删除旧 Passkey',
-          '新的可直接登录 Passkey 已注册。旧的这条记录已不能用于登录，是否删除？')) {
+          '新的可直接登录 Passkey 已注册。旧的这条仍可作二验，是否删除？')) {
           try {
             await api('/api/settings/passkey/delete', { id: p.id });
             toast('旧 Passkey 已删除', 'success');
@@ -1291,9 +1329,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
         }
         refresh();
       } catch (e) {
-        toast(e instanceof PrfUnsupportedError
-          ? PRF_UNSUPPORTED_MESSAGE
-          : `启用失败：${errText(e, '已取消或不受支持')}`, 'error');
+        toast(`启用失败：${errText(e, '已取消或不受支持')}`, 'error');
       }
     }),
     btn('删除', 'btn btn-ghost btn-small danger', async () => {
@@ -1308,13 +1344,13 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
     const name = await promptDialog('添加 Passkey', '名称（如 手机 / 钥匙串 / 密码管理器）');
     if (name === null) return;
     try {
-      await registerDirectPasskey(name || undefined);
-      toast('Passkey 已添加，可直接登录', 'success');
+      const registered = await registerDirectPasskey(name || undefined);
+      toast(registered.prfEnabled
+        ? 'Passkey 已添加，可直接登录'
+        : PRF_UNSUPPORTED_MESSAGE, registered.prfEnabled ? 'success' : 'error');
       refresh();
     } catch (e) {
-      toast(e instanceof PrfUnsupportedError
-        ? PRF_UNSUPPORTED_MESSAGE
-        : `添加失败：${errText(e, '已取消或不受支持')}`, 'error');
+      toast(`添加失败：${errText(e, '已取消或不受支持')}`, 'error');
     }
   });
   if (!passkeySupported()) addPasskey.disabled = true;
@@ -1342,12 +1378,12 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
     } catch (e) { toast(`操作失败：${errText(e)}`, 'error'); }
   });
   const disableTotp = info.totpEnabled ? btn('禁用 TOTP', 'btn btn-small btn-danger', async () => {
-    if (!info.passkeys.some((p) => p.directLogin)) {
-      toast('没有已启用直接登录的 Passkey 时不能禁用 TOTP', 'error');
+    if (info.passkeys.length === 0) {
+      toast('没有 Passkey 时不能禁用 TOTP', 'error');
       return;
     }
     if (!(await confirmDialog('禁用 TOTP',
-      '禁用后主密码登录需配合一次性恢复码，日常请用 Passkey 直接登录。确定？', true))) return;
+      '禁用后第二重验证只剩 Passkey 与一次性恢复码。确定？', true))) return;
     try {
       await api('/api/settings/totp/disable', {});
       toast('TOTP 已禁用', 'success');
@@ -1467,7 +1503,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
       savePrefs),
     settingsSection('会话',
       el('div', { class: 'row-gap' },
-        btn('立即锁定', 'btn btn-small', () => { close(); lockVault(true); }),
+        btn('立即锁定', 'btn btn-small', () => { close(); void lockAndLogout('manual'); }),
         btn('退出登录', 'btn btn-small btn-danger', () => { close(); void logout(); }))),
     settingsSection('审计日志', loadAudit, auditArea),
   );
@@ -1494,6 +1530,16 @@ async function boot(): Promise<void> {
   if (state.authenticated && (await requestSharedState())) {
     enterMain();
     return;
+  }
+  if (state.authenticated) {
+    // Leftover session (browser stayed open / session restored) but no tab
+    // holds the unlocked vault: never unlock with the master password
+    // alone. Invalidate the session and require a full login with TOTP.
+    // The server additionally refuses to hand out the vault blob to
+    // sessions whose second factor is not fresh, so this is not UI-only.
+    state.authenticated = false;
+    state.status.authenticated = false;
+    try { await api('/api/auth/logout', { reason: 'stale_session' }); } catch { /* render login anyway */ }
   }
   renderUnlock();
 }

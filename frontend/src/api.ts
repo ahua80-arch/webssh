@@ -148,40 +148,43 @@ export class PrfUnsupportedError extends Error {
 }
 
 export const PRF_UNSUPPORTED_MESSAGE =
-  '当前 Passkey 保管方不支持 PRF 直接登录（同步型密码管理器支持情况不一），' +
-  '可换用支持 PRF 的钥匙串/密码管理器重新注册，或使用主密码 + TOTP 登录。';
+  '当前 Passkey 保管方不支持 PRF 直接登录，已保存为二验 Passkey' +
+  '（主密码 + Passkey 登录）。直接登录需换支持 PRF 的钥匙串/密码管理器。';
 
 export interface RegisteredPasskey {
   credentialId: string;
+  /** True when the provider enabled PRF and a wrapped vault key was stored. */
+  prfEnabled: boolean;
 }
 
 /**
  * Create a passkey (server options request the PRF extension) and verify
  * it with the server. `extraVerify` may be a callback run after creation
- * (it receives the credential id, e.g. to obtain the PRF output and wrap
- * the vault key) whose result is merged into the verify body. Throws
- * PrfUnsupportedError before contacting verify when the authenticator
- * did not enable PRF, so no unusable credential is stored.
+ * (it receives the credential id and whether PRF was enabled, e.g. to
+ * obtain the PRF output and wrap the vault key) whose result is merged
+ * into the verify body. A provider without PRF (e.g. Bitwarden) is not an
+ * error: the credential is stored as a second-factor passkey and
+ * prfEnabled comes back false.
  */
 export async function registerPasskey(
   optionsPath: string,
   verifyPath: string,
   extra: Json = {},
   name?: string,
-  extraVerify: Json | ((credentialId: string) => Promise<Json>) = {},
+  extraVerify: Json | ((credentialId: string, prfEnabled: boolean) => Promise<Json>) = {},
 ): Promise<RegisteredPasskey> {
   const { publicKey } = await api<{ publicKey: Json }>(optionsPath, extra);
   const cred = (await navigator.credentials.create({ publicKey: prepareCreationOptions(publicKey) })) as PublicKeyCredential | null;
   if (!cred) throw new Error('passkey_cancelled');
-  const prf = cred.getClientExtensionResults().prf;
-  if (!prf?.enabled) throw new PrfUnsupportedError();
-  const extraFields = typeof extraVerify === 'function' ? await extraVerify(cred.id) : extraVerify;
+  const prfEnabled = cred.getClientExtensionResults().prf?.enabled === true;
+  const extraFields = typeof extraVerify === 'function'
+    ? await extraVerify(cred.id, prfEnabled) : extraVerify;
   await api(verifyPath, {
     ...extra, ...extraFields,
     credential: serializeCredential(cred),
     ...(name ? { name } : {}),
   });
-  return { credentialId: cred.id };
+  return { credentialId: cred.id, prfEnabled };
 }
 
 /**
@@ -219,16 +222,31 @@ export interface PasskeyDirectLogin {
  * yields the PRF output that unwraps the vault key locally.
  */
 export async function authenticatePasskeyDirect(): Promise<PasskeyDirectLogin> {
-  const { publicKey } = await api<{ publicKey: Json }>('/api/auth/passkey/options', {});
+  const { publicKey } = await api<{ publicKey: Json }>('/api/auth/passkey/options', { mode: 'direct' });
   const cred = (await navigator.credentials.get({ publicKey: prepareRequestOptions(publicKey) })) as PublicKeyCredential | null;
   if (!cred) throw new Error('passkey_cancelled');
   const first = cred.getClientExtensionResults().prf?.results?.first;
   if (!first) throw new PrfUnsupportedError();
   const r = await api<{ ok: true; prfWrappedKey: PrfWrappedKey }>(
-    '/api/auth/passkey/verify', { credential: serializeCredential(cred) });
+    '/api/auth/passkey/verify', { credential: serializeCredential(cred), mode: 'direct' });
   return {
     credentialId: cred.id,
     prfOutput: new Uint8Array(first as ArrayBuffer),
     prfWrappedKey: r.prfWrappedKey,
   };
+}
+
+/**
+ * Passkey as second factor: plain WebAuthn assertion (no PRF), for
+ * providers like Bitwarden that cannot do direct login. On success the
+ * server creates the session; the master password still decrypts locally.
+ */
+export async function authenticatePasskeySecond(): Promise<void> {
+  const { publicKey } = await api<{ publicKey: Json }>(
+    '/api/auth/passkey/options', { mode: 'second' });
+  const cred = (await navigator.credentials.get(
+    { publicKey: prepareRequestOptions(publicKey) })) as PublicKeyCredential | null;
+  if (!cred) throw new Error('passkey_cancelled');
+  await api('/api/auth/passkey/verify',
+    { credential: serializeCredential(cred), mode: 'second' });
 }
