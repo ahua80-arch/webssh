@@ -172,7 +172,10 @@ textarea.key-area { resize: vertical; font-size: 12px; }
    it propose too many cols, the canvas overflows, and the resulting page
    scrollbar toggling oscillates the layout width (whole-page jitter). */
 .term-container { position: absolute; inset: 0; overflow: hidden; }
-.term-container .xterm { height: 100%; padding: 6px; }
+.term-container .xterm { height: 100%; padding: 6px; background: var(--term-bg); }
+/* xterm.css defaults the viewport to black; without this the padding /
+   uncovered area shows as a thick black frame in light theme. */
+.term-container .xterm-viewport { background-color: var(--term-bg); }
 .editor-host { position: absolute; inset: 0; pointer-events: none; }
 .editor-drawer {
   position: absolute; inset: 0; display: flex; flex-direction: column; pointer-events: auto;

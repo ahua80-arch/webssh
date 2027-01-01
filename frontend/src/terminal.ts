@@ -58,9 +58,16 @@ export class TerminalSession {
     this.term.loadAddon(this.fit);
     this.term.loadAddon(new WebLinksAddon());
     this.term.open(container);
+    // Clicking anywhere in the terminal area must focus the input textarea,
+    // even if focus was lost to a modal/button after connecting.
+    container.addEventListener('pointerdown', () => this.term.focus());
     this.term.onData((data) => {
       if (this.ws?.readyState === WebSocket.OPEN && this.state === 'ready') {
-        this.ws.send(new TextEncoder().encode(data));
+        try {
+          this.ws.send(new TextEncoder().encode(data));
+        } catch (e) {
+          this.setState('error', `输入发送失败: ${errText(e)}`);
+        }
       }
     });
     this.term.onResize(({ cols, rows }) => {

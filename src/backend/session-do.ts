@@ -5,6 +5,16 @@ import { SSHClient, type SocketAdapter } from '../ssh/client';
 import { SFTPClient } from '../ssh/sftp';
 import { SftpWsHandler } from './sftp-handler';
 
+/** Normalize a binary WebSocket message to bytes. Workers delivers binary
+ *  messages as Blob (not ArrayBuffer), so both must be handled or terminal
+ *  input / SFTP upload chunks are silently dropped. */
+async function binaryMessageBytes(data: unknown): Promise<Uint8Array | null> {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (data instanceof Blob) return new Uint8Array(await data.arrayBuffer());
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
+
 const TICKET_TTL_MS = 60_000;
 const FINGERPRINT_TIMEOUT_MS = 120_000;
 
@@ -69,8 +79,9 @@ export class SSHSessionDO {
     server.addEventListener('message', (event) => {
       void (async () => {
         if (typeof event.data !== 'string') {
-          // terminal input
-          const data = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : null;
+          // Terminal input. Workers delivers binary WS messages as Blob,
+          // not ArrayBuffer (verified against workerd), so normalize both.
+          const data = await binaryMessageBytes(event.data);
           if (data && this.shellChannel) await this.shellChannel.send(data).catch(() => undefined);
           return;
         }
@@ -183,7 +194,13 @@ export class SSHSessionDO {
       );
       this.sftpHandler = handler;
       server.addEventListener('message', (event) => {
-        void handler.handleMessage(event.data as string | ArrayBuffer).catch(() => undefined);
+        void (async () => {
+          // Binary upload chunks arrive as Blob in Workers; normalize.
+          const data = typeof event.data === 'string'
+            ? event.data
+            : await binaryMessageBytes(event.data);
+          if (data !== null) await handler.handleMessage(data);
+        })().catch(() => undefined);
       });
       server.addEventListener('close', () => handler.dispose());
       server.addEventListener('error', () => handler.dispose());

@@ -83,10 +83,10 @@ export class SftpWsHandler {
     this.sendBinary = sendBinary;
   }
 
-  async handleMessage(data: string | ArrayBuffer): Promise<void> {
+  async handleMessage(data: string | Uint8Array | ArrayBuffer): Promise<void> {
     if (this.disposed) return;
     if (typeof data !== 'string') {
-      this.onUploadChunk(new Uint8Array(data));
+      this.onUploadChunk(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
       return;
     }
     let msg: SftpClientMessage;
