@@ -324,6 +324,13 @@ async function lockAndLogout(reason: LockReason): Promise<void> {
   channel?.postMessage({ type: 'logout' });
   renderUnlock();
   try { await api('/api/auth/logout', { reason }); } catch { /* already locked locally */ }
+  // Refresh auth status: it may predate setup or settings changes (TOTP
+  // enabled/disabled, passkeys added), which decide which second-factor
+  // tabs the login form shows.
+  try {
+    state.status = await api<AuthStatus>('/api/auth/status');
+    if (!state.authenticated) renderUnlock();
+  } catch { /* keep the form already shown */ }
 }
 
 function lockCard(title: string, subtitle: string): { card: HTMLElement; body: HTMLElement } {
