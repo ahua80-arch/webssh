@@ -134,10 +134,10 @@ function codesBlock(codes: string[], recoveryKey?: string): HTMLElement {
     );
   }
   wrap.append(
-    el('div', { class: 'codes-label' }, '恢复码（每个只能用一次，用于替代 TOTP，与主密码/恢复密钥配合登录）'),
+    el('div', { class: 'codes-label' }, '二验恢复码（每个只能用一次，用于替代 TOTP，与主密码/主密码恢复密钥配合登录）'),
     el('div', { class: 'codes-grid' }, ...codes.map((c) => el('span', { class: 'code-item mono' }, c))),
     btn('复制全部', 'btn btn-small', () => void copyText(
-      [...(recoveryKey ? [`主密码恢复密钥: ${recoveryKey}`] : []), '恢复码:', ...codes].join('\n'))),
+      [...(recoveryKey ? [`主密码恢复密钥: ${recoveryKey}`] : []), '二验恢复码:', ...codes].join('\n'))),
   );
   return wrap;
 }
@@ -383,14 +383,14 @@ function renderUnlock(): void {
   const masterInput = passwordInput();
   const recoveryKeyInput = textInput({ placeholder: 'XXXX-XXXX-XXXX-…' });
   recoveryKeyInput.classList.add('hidden');
-  const toggleRecovery = btn('忘记主密码？用恢复密钥解锁', 'btn btn-ghost btn-small', () => {
+  const toggleRecovery = btn('忘记主密码？用主密码恢复密钥解锁', 'btn btn-ghost btn-small', () => {
     useRecoveryKey = !useRecoveryKey;
     masterInput.classList.toggle('hidden', useRecoveryKey);
     recoveryKeyInput.classList.toggle('hidden', !useRecoveryKey);
-    toggleRecovery.textContent = useRecoveryKey ? '改用主密码解锁' : '忘记主密码？用恢复密钥解锁';
+    toggleRecovery.textContent = useRecoveryKey ? '改用主密码解锁' : '忘记主密码？用主密码恢复密钥解锁';
     (useRecoveryKey ? recoveryKeyInput : masterInput).focus();
   });
-  body.append(field('主密码 / 恢复密钥', el('span', { class: 'stack' }, masterInput, recoveryKeyInput)), toggleRecovery);
+  body.append(field('主密码 / 主密码恢复密钥', el('span', { class: 'stack' }, masterInput, recoveryKeyInput)), toggleRecovery);
 
   const passkeySecondAvailable = (status?.passkeyCount ?? 0) > 0 && passkeySupported();
   let method: 'passkey' | 'totp' | 'recovery' = passkeySecondAvailable
@@ -410,8 +410,8 @@ function renderUnlock(): void {
       panes.totp = field('TOTP 验证码', totpInput);
       tabDefs.push(['totp', 'TOTP']);
     }
-    panes.recovery = field('恢复码（使用后失效）', recoveryInput);
-    tabDefs.push(['recovery', '恢复码']);
+    panes.recovery = field('二验恢复码（使用后失效）', recoveryInput);
+    tabDefs.push(['recovery', '二验恢复码']);
     const tabs = el('div', { class: 'tabs' });
     for (const [m, label] of tabDefs) {
       const t = btn(label, `tab${m === method ? ' active' : ''}`, () => {
@@ -429,7 +429,7 @@ function renderUnlock(): void {
     }
     if (!status?.totpEnabled) {
       body.append(el('p', { class: 'field-hint' },
-        'TOTP 已禁用：第二重验证可用 Passkey 或一次性恢复码。'));
+        'TOTP 已禁用：第二重验证可用 Passkey 或一次性二验恢复码。'));
     }
   }
 
@@ -511,7 +511,7 @@ function renderUnlock(): void {
             if (!totpInput.value.trim()) { err.show('请输入 TOTP 验证码'); return; }
             await api('/api/auth/totp', { code: totpInput.value.trim() });
           } else {
-            if (!recoveryInput.value.trim()) { err.show('请输入恢复码'); return; }
+            if (!recoveryInput.value.trim()) { err.show('请输入二验恢复码'); return; }
             await api('/api/auth/recovery', { code: normalizeCode(recoveryInput.value) });
           }
         } catch (e) {
@@ -525,7 +525,7 @@ function renderUnlock(): void {
       }
       const secret = useRecoveryKey ? recoveryKeyInput.value.trim() : masterInput.value;
       if (!secret) {
-        err.show(useRecoveryKey ? '请输入恢复密钥' : '已通过验证，请输入主密码解锁');
+        err.show(useRecoveryKey ? '请输入主密码恢复密钥' : '已通过验证，请输入主密码解锁');
         renderUnlockKeepError();
         return;
       }
@@ -541,10 +541,10 @@ function renderUnlock(): void {
         state.version = fetched.version;
         state.recoveryUnlocked = useRecoveryKey;
         enterMain();
-        if (useRecoveryKey) toast('已用恢复密钥解锁，建议立即修改主密码', 'success');
+        if (useRecoveryKey) toast('已用主密码恢复密钥解锁，建议立即修改主密码', 'success');
       } catch (e) {
         if (e instanceof VaultDecryptError) {
-          err.show(useRecoveryKey ? '恢复密钥不正确' : '主密码不正确（已通过验证，只需重新输入主密码）');
+          err.show(useRecoveryKey ? '主密码恢复密钥不正确' : '主密码不正确（已通过验证，只需重新输入主密码）');
           renderUnlockKeepError();
         } else {
           err.show(`解锁失败：${errText(e)}`);
@@ -592,7 +592,7 @@ function renderSetup(): void {
   }
 
   function renderSteps(): void {
-    const labels = ['主密码', 'TOTP', 'Passkey', '恢复码', '完成'];
+    const labels = ['主密码', 'TOTP', 'Passkey', '二验恢复码', '完成'];
     stepsBar.replaceChildren(...labels.map((l, i) =>
       el('span', { class: `step${i + 1 === step ? ' active' : ''}${i + 1 < step ? ' done' : ''}` }, `${i + 1}. ${l}`)));
   }
@@ -736,13 +736,13 @@ function renderSetup(): void {
     if (recoveryCodes.length === 0) recoveryCodes = generateRecoveryCodes(8);
     const saved = el('input', { type: 'checkbox' });
     const next = btn('下一步', 'btn btn-primary', () => {
-      if (!saved.checked) { err.show('请先确认已保存恢复码与恢复密钥'); return; }
+      if (!saved.checked) { err.show('请先确认已保存二验恢复码与主密码恢复密钥'); return; }
       showStep(5);
     });
     content.append(
       el('p', { class: 'modal-text warn-text' }, '以下内容只显示这一次，请保存到安全的地方。'),
       codesBlock(recoveryCodes, created.recoveryKey),
-      el('label', { class: 'check-row' }, saved, el('span', {}, '我已保存恢复码与主密码恢复密钥')),
+      el('label', { class: 'check-row' }, saved, el('span', {}, '我已保存二验恢复码与主密码恢复密钥')),
       el('div', { class: 'modal-actions' }, btn('上一步', 'btn', () => showStep(3)), next),
     );
   }
@@ -990,7 +990,7 @@ function enterMain(): void {
   bannerEl.classList.toggle('hidden', !state.recoveryUnlocked);
   if (state.recoveryUnlocked) {
     bannerEl.replaceChildren(
-      el('span', {}, '你使用恢复密钥解锁，建议立即修改主密码。'),
+      el('span', {}, '你使用主密码恢复密钥解锁，建议立即修改主密码。'),
       btn('修改主密码', 'btn btn-small btn-primary', () => void settingsDialog('password')));
   }
   resetIdleTimer();
@@ -1253,7 +1253,7 @@ async function exportVault(): Promise<void> {
   await saveChain;
   if (!state.blob) return;
   downloadBlob(new Blob([JSON.stringify(state.blob, null, 2)], { type: 'application/json' }), 'webssh-vault.json');
-  toast('已导出加密保险库文件（仍需主密码或恢复密钥解密）', 'success');
+  toast('已导出加密保险库文件（仍需主密码或主密码恢复密钥解密）', 'success');
 }
 
 function importVaultDialog(): void {
@@ -1268,7 +1268,7 @@ function importVaultDialog(): void {
     err.clear();
     const file = fileInput.files?.[0];
     if (!file) { err.show('请选择保险库文件'); return; }
-    if (!password.value) { err.show('请输入该保险库的主密码（或恢复密钥）'); return; }
+    if (!password.value) { err.show('请输入该保险库的主密码（或主密码恢复密钥）'); return; }
     doImport.disabled = true;
     try {
       const blob = JSON.parse(await file.text()) as VaultBlob;
@@ -1295,8 +1295,8 @@ function importVaultDialog(): void {
   });
   const body = el('div', { class: 'modal-body' },
     fileField('保险库文件', fileInput),
-    secretField('主密码 / 恢复密钥', password),
-    el('label', { class: 'check-row' }, useRecovery, el('span', {}, '上面填的是恢复密钥')),
+    secretField('主密码 / 主密码恢复密钥', password),
+    el('label', { class: 'check-row' }, useRecovery, el('span', {}, '上面填的是主密码恢复密钥')),
     el('label', { class: 'check-row' }, modeMerge, el('span', {}, '合并（相同 ID 以导入为准）')),
     el('label', { class: 'check-row' }, modeOverwrite, el('span', {}, '覆盖（替换全部主机与设置）')),
     err.node,
@@ -1442,7 +1442,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
       return;
     }
     if (!(await confirmDialog('禁用 TOTP',
-      '禁用后第二重验证只剩 Passkey 与一次性恢复码。确定？', true))) return;
+      '禁用后第二重验证只剩 Passkey 与一次性二验恢复码。确定？', true))) return;
     try {
       await api('/api/settings/totp/disable', {});
       toast('TOTP 已禁用', 'success');
@@ -1451,13 +1451,13 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
   }) : null;
 
   // Recovery codes
-  const regen = btn('重新生成恢复码', 'btn btn-small', async () => {
-    if (!(await confirmDialog('重新生成恢复码', '旧恢复码将全部失效。新恢复码只显示一次。确定？', true))) return;
+  const regen = btn('重新生成二验恢复码', 'btn btn-small', async () => {
+    if (!(await confirmDialog('重新生成二验恢复码', '旧二验恢复码将全部失效。新二验恢复码只显示一次。确定？', true))) return;
     const codes = generateRecoveryCodes(8);
     try {
       await api('/api/settings/recovery/regenerate', { recoveryCodeHashes: await recoveryCodeHashes(codes) });
       const saved = el('input', { type: 'checkbox' });
-      const m = showModal('新恢复码', el('div', { class: 'modal-body' },
+      const m = showModal('新二验恢复码', el('div', { class: 'modal-body' },
         el('p', { class: 'modal-text warn-text' }, '只显示这一次，请立即保存。'),
         codesBlock(codes),
         el('label', { class: 'check-row' }, saved, el('span', {}, '我已保存')),
@@ -1494,7 +1494,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
       state.recoveryUnlocked = false;
       bannerEl.classList.add('hidden');
       channel?.postMessage({ type: 'update', data: state.data, blob: state.blob, version: state.version });
-      toast('主密码已修改（恢复密钥不变）', 'success');
+      toast('主密码已修改（主密码恢复密钥不变）', 'success');
       oldPw.value = newPw.value = newPw2.value = '';
     } catch (e) {
       pwErr.show(e instanceof ApiError && e.status === 409
@@ -1504,7 +1504,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
   });
   const passwordSection = settingsSection('主密码',
     state.recoveryUnlocked
-      ? el('p', { class: 'modal-text warn-text' }, '你使用恢复密钥解锁，可直接设置新主密码。')
+      ? el('p', { class: 'modal-text warn-text' }, '你使用主密码恢复密钥解锁，可直接设置新主密码。')
       : secretField('旧主密码', oldPw),
     secretField('新主密码', newPw),
     secretField('再次输入新主密码', newPw2),
@@ -1554,7 +1554,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
     settingsSection('Passkey', ...(passkeyRows.length ? passkeyRows : [el('p', { class: 'muted' }, '尚未注册 Passkey')]), addPasskey),
     settingsSection('TOTP', el('p', { class: 'muted' }, info.totpEnabled ? '已启用' : '未启用'),
       el('div', { class: 'row-gap' }, resetTotp, disableTotp), totpArea),
-    settingsSection('恢复码', el('p', { class: 'muted' }, `剩余可用 ${info.recoveryCodesRemaining} 个`), regen),
+    settingsSection('二验恢复码', el('p', { class: 'muted' }, `剩余可用 ${info.recoveryCodesRemaining} 个`), regen),
     passwordSection,
     settingsSection('偏好',
       field('主题', themeSelect),
