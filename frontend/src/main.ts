@@ -1105,7 +1105,14 @@ function hostForm(existing?: VaultHost): void {
     keyFile.value = '';
   });
   const initialCommand = textInput({ value: h.initialCommand, placeholder: '连接后自动执行（可空）' });
-  const fingerprint = textInput({ value: h.fingerprint, placeholder: 'SHA256:…（首次连接自动保存）' });
+  // Host fingerprint is recorded automatically on first connect; the user
+  // never edits it by hand. Read-only here, with a clear button for the
+  // reinstall case (next connect re-confirms and re-saves).
+  const fingerprint = textInput({ value: h.fingerprint, placeholder: '首次连接自动保存', readonly: 'readonly', class: 'mono' });
+  const clearFp = btn('清除', 'btn btn-small', () => { fingerprint.value = ''; clearFp.classList.add('hidden'); });
+  if (!h.fingerprint) clearFp.classList.add('hidden');
+  const fpField = field('主机指纹', el('span', { class: 'fp-row' }, fingerprint, clearFp));
+  fpField.classList.add('span-2');
   const err = errorLine();
 
   const pwField = secretField('密码', password);
@@ -1163,7 +1170,7 @@ function hostForm(existing?: VaultHost): void {
     field('用户名', username), field('认证方式', authMethod),
     pwField, keyField,
     field('备注', note), field('初始命令', initialCommand),
-    field('初始命令', initialCommand), field('主机指纹', fingerprint),
+    fpField,
     el('label', { class: 'check-row' }, pinned, el('span', {}, '置顶')),
     err.node,
     el('div', { class: 'modal-actions' }, btn('取消', 'btn', () => modal.close()), save));
