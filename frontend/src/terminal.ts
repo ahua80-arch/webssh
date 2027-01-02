@@ -51,6 +51,7 @@ export class TerminalSession {
   private ws: WebSocket | null = null;
   private resizeObs: ResizeObserver | null = null;
   private host: VaultHost | null = null;
+  private sendInput: ((data: string) => void) | null = null;
   private cb: TerminalCallbacks;
   state: TermState = 'idle';
 
@@ -94,6 +95,19 @@ export class TerminalSession {
           helper.value = '';
         }, true);
       }
+      // With an IME active, keydown arrives as key='Process' and the IME
+      // composes; Enter then only commits, needing a second Enter to run.
+      // Intercept before composition: derive the character from the
+      // physical key code, send it directly, and swallow the event.
+      helper.addEventListener('keydown', (ev) => {
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        if (ev.key !== 'Process' && !ev.isComposing && ev.keyCode !== 229) return;
+        const ch = physicalKeyChar(ev);
+        ev.preventDefault();
+        ev.stopPropagation();
+        helper.value = '';
+        if (ch) this.sendInput?.(ch);
+      }, true);
     }
     // Clicking anywhere in the terminal area must focus the input textarea,
     // even if focus was lost to a modal/button after connecting.
@@ -107,6 +121,7 @@ export class TerminalSession {
         }
       }
     };
+    this.sendInput = sendInput;
     this.term.onData(sendInput);
     // Plain ASCII goes straight to the server, bypassing the IME entirely;
     // composition events are suppressed above so nothing is sent twice.
@@ -313,4 +328,28 @@ export class TerminalSession {
     this.resizeObs?.disconnect();
     this.term.dispose();
   }
+}
+
+/** Character for a physical key (US layout) when an IME hides ev.key. */
+function physicalKeyChar(ev: KeyboardEvent): string | null {
+  const code = ev.code;
+  if (/^Key[A-Z]$/.test(code)) {
+    const letter = code.slice(3).toLowerCase();
+    return ev.shiftKey ? letter.toUpperCase() : letter;
+  }
+  if (/^Digit[0-9]$/.test(code)) {
+    return ev.shiftKey ? ')!@#$%^&*('[Number(code.slice(5))] : code.slice(5);
+  }
+  const punct: Record<string, [string, string]> = {
+    Minus: ['-', '_'], Equal: ['=', '+'], BracketLeft: ['[', '{'],
+    BracketRight: [']', '}'], Backslash: ['\\', '|'], Semicolon: [';', ':'],
+    Quote: ["'", '"'], Backquote: ['`', '~'], Comma: [',', '<'],
+    Period: ['.', '>'], Slash: ['/', '?'], Space: [' ', ' '],
+  };
+  const pair = punct[code];
+  if (pair) return ev.shiftKey ? pair[1] : pair[0];
+  if (code === 'Enter' || code === 'NumpadEnter') return '\r';
+  if (code === 'Backspace') return '\x7f';
+  if (code === 'Tab') return '\t';
+  return null;
 }
