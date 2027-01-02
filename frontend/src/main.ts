@@ -148,7 +148,7 @@ function themeToggleButton(extraClass = ''): HTMLButtonElement {
   const b = btn('', `btn btn-ghost btn-small theme-toggle ${extraClass}`, () => toggleTheme());
   const sync = () => {
     const cur = resolvedTheme();
-    b.textContent = cur === 'light' ? '◐ 护眼' : cur === 'eye' ? '☾ 深色' : '☀ 浅色';
+    b.textContent = cur === 'light' ? '☀ 浅色' : cur === 'eye' ? '◐ 护眼' : '☾ 深色';
     b.title = '切换主题：浅色 → 护眼 → 深色（设置里可改回跟随系统）';
   };
   sync();
