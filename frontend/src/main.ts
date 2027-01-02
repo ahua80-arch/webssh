@@ -915,6 +915,12 @@ function updateTermStatus(s: TermState, message?: string): void {
   };
   termStatusEl.textContent = labels[s];
   termStatusEl.className = `term-status term-${s}`;
+  // The green bar marks the connected host; clear it when the session ends
+  // so it never sticks on a host that is no longer connected.
+  if ((s === 'closed' || s === 'error' || s === 'idle') && state.currentHostId) {
+    state.currentHostId = null;
+    renderHosts();
+  }
   // Tab title carries the host name so multiple tabs are distinguishable.
   document.title = alias && (s === 'connecting' || s === 'fingerprint' || s === 'ready')
     ? `${alias} - WebSSH` : 'WebSSH';
