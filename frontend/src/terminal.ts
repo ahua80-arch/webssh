@@ -77,37 +77,17 @@ export class TerminalSession {
     this.term.loadAddon(this.fit);
     this.term.loadAddon(new WebLinksAddon());
     this.term.open(container);
-    // Suppress IME composition in the helper textarea (a forgotten Chinese
-    // IME otherwise swallows shell commands and re-commits them on Enter).
-    // Capture-phase stopPropagation keeps xterm's own composition handling
-    // from ever seeing it. The textarea stays editable so the right-click
-    // Paste menu keeps working (readOnly removed it).
+    // Read-only helper textarea: the IME cannot compose in it, so a
+    // forgotten Chinese IME never swallows or duplicates shell commands.
+    // Side effect: the browser drops Paste from the right-click menu, so
+    // we provide our own menu below.
     const helper = container.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea');
     if (helper) {
+      helper.readOnly = true;
       helper.setAttribute('autocapitalize', 'none');
       helper.setAttribute('autocomplete', 'off');
       helper.setAttribute('autocorrect', 'off');
       helper.spellcheck = false;
-      for (const type of ['compositionstart', 'compositionupdate', 'compositionend']) {
-        helper.addEventListener(type, (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          helper.value = '';
-        }, true);
-      }
-      // With an IME active, keydown arrives as key='Process' and the IME
-      // composes; Enter then only commits, needing a second Enter to run.
-      // Intercept before composition: derive the character from the
-      // physical key code, send it directly, and swallow the event.
-      helper.addEventListener('keydown', (ev) => {
-        if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-        if (ev.key !== 'Process' && !ev.isComposing && ev.keyCode !== 229) return;
-        const ch = physicalKeyChar(ev);
-        ev.preventDefault();
-        ev.stopPropagation();
-        helper.value = '';
-        if (ch) this.sendInput?.(ch);
-      }, true);
     }
     // Clicking anywhere in the terminal area must focus the input textarea,
     // even if focus was lost to a modal/button after connecting.
@@ -123,15 +103,36 @@ export class TerminalSession {
     };
     this.sendInput = sendInput;
     this.term.onData(sendInput);
-    // Plain ASCII goes straight to the server, bypassing the IME entirely;
-    // composition events are suppressed above so nothing is sent twice.
-    this.term.attachCustomKeyEventHandler((ev) => {
-      if (ev.type !== 'keydown' || ev.ctrlKey || ev.metaKey || ev.altKey) return true;
-      if (ev.key.length === 1 && ev.key >= ' ' && ev.key <= '~') {
-        sendInput(ev.key);
-        return false;
+    container.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      document.querySelector('.term-context-menu')?.remove();
+      const menu = document.createElement('div');
+      menu.className = 'term-context-menu';
+      menu.style.left = `${ev.clientX}px`;
+      menu.style.top = `${ev.clientY}px`;
+      const item = (label: string, fn: () => void) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.addEventListener('click', () => { menu.remove(); fn(); });
+        menu.append(b);
+      };
+      if (this.term.hasSelection()) {
+        item('复制', () => { void navigator.clipboard?.writeText(this.term.getSelection()); });
       }
-      return true;
+      item('粘贴', () => {
+        void navigator.clipboard?.readText().then((text) => {
+          if (text) this.term.paste(text);
+          this.term.focus();
+        }).catch(() => {
+          this.setState('error', '浏览器拒绝读取剪贴板，请用快捷键粘贴');
+        });
+      });
+      document.body.append(menu);
+      const close = (e: Event) => {
+        if (!menu.contains(e.target as Node)) { menu.remove(); document.removeEventListener('pointerdown', close, true); }
+      };
+      document.addEventListener('pointerdown', close, true);
     });
     this.term.onResize(({ cols, rows }) => {
       if (this.ws?.readyState === WebSocket.OPEN) {
@@ -330,26 +331,3 @@ export class TerminalSession {
   }
 }
 
-/** Character for a physical key (US layout) when an IME hides ev.key. */
-function physicalKeyChar(ev: KeyboardEvent): string | null {
-  const code = ev.code;
-  if (/^Key[A-Z]$/.test(code)) {
-    const letter = code.slice(3).toLowerCase();
-    return ev.shiftKey ? letter.toUpperCase() : letter;
-  }
-  if (/^Digit[0-9]$/.test(code)) {
-    return ev.shiftKey ? ')!@#$%^&*('[Number(code.slice(5))] : code.slice(5);
-  }
-  const punct: Record<string, [string, string]> = {
-    Minus: ['-', '_'], Equal: ['=', '+'], BracketLeft: ['[', '{'],
-    BracketRight: [']', '}'], Backslash: ['\\', '|'], Semicolon: [';', ':'],
-    Quote: ["'", '"'], Backquote: ['`', '~'], Comma: [',', '<'],
-    Period: ['.', '>'], Slash: ['/', '?'], Space: [' ', ' '],
-  };
-  const pair = punct[code];
-  if (pair) return ev.shiftKey ? pair[1] : pair[0];
-  if (code === 'Enter' || code === 'NumpadEnter') return '\r';
-  if (code === 'Backspace') return '\x7f';
-  if (code === 'Tab') return '\t';
-  return null;
-}
