@@ -249,6 +249,11 @@ textarea.key-area { resize: vertical; font-size: 12px; }
 .host-form .modal-actions { margin-top: 8px; }
 .host-form .stack { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .host-form textarea.key-area { width: 100%; }
+.fp-row { display: flex; gap: 6px; align-items: stretch; }
+.fp-row input { flex: 1; width: auto; min-width: 0; color: var(--muted); }
+.fp-row .btn { flex: none; }
+.host-form .check-row { grid-column: 1; align-self: center; }
+.host-form .modal-actions { grid-column: 2; margin-top: 0; align-self: center; }
 .fp-box { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; line-height: 1.9; }
 .fp-text { word-break: break-all; color: var(--amber); }
 .fp-old { word-break: break-all; color: var(--muted); text-decoration: line-through; }
