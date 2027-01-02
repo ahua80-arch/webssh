@@ -50,6 +50,9 @@ export class TerminalSession {
     this.cb = cb;
     this.term = new Terminal({
       cursorBlink: true,
+      // Keep a solid block cursor even when the terminal loses focus;
+      // the default hollow outline is nearly invisible in light theme.
+      cursorInactiveStyle: 'block',
       fontSize: 14,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       scrollback: 5000,
