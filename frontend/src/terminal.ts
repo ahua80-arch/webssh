@@ -53,6 +53,10 @@ export class TerminalSession {
       fontSize: 14,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       scrollback: 5000,
+      // Programs like apt draw dark text on a saturated green progress
+      // bar; in the light theme that is unreadable. Let xterm adjust the
+      // foreground until it meets a readable contrast ratio.
+      minimumContrastRatio: 4.5,
       theme: TERM_THEMES[resolvedTheme()],
     });
     this.term.loadAddon(this.fit);
