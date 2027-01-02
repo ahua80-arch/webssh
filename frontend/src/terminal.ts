@@ -70,7 +70,7 @@ export class TerminalSession {
     // Clicking anywhere in the terminal area must focus the input textarea,
     // even if focus was lost to a modal/button after connecting.
     container.addEventListener('pointerdown', () => this.term.focus());
-    this.term.onData((data) => {
+    const sendInput = (data: string) => {
       if (this.ws?.readyState === WebSocket.OPEN && this.state === 'ready') {
         try {
           this.ws.send(new TextEncoder().encode(data));
@@ -78,6 +78,19 @@ export class TerminalSession {
           this.setState('error', `输入发送失败: ${errText(e)}`);
         }
       }
+    };
+    this.term.onData(sendInput);
+    // Bypass the IME for plain ASCII typing: intercept the keydown before
+    // composition starts and send the character directly, so a forgotten
+    // Chinese IME never swallows shell commands. Paste (incl. Chinese
+    // text) still goes through onData untouched.
+    this.term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== 'keydown' || ev.ctrlKey || ev.metaKey || ev.altKey) return true;
+      if (ev.key.length === 1 && ev.key >= ' ' && ev.key <= '~') {
+        sendInput(ev.key);
+        return false;
+      }
+      return true;
     });
     this.term.onResize(({ cols, rows }) => {
       if (this.ws?.readyState === WebSocket.OPEN) {
