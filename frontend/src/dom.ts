@@ -53,17 +53,19 @@ export function secretField(label: string, input: HTMLInputElement, hint?: strin
   return field(label, el('span', { class: 'secret-row' }, input, toggle), hint);
 }
 
-/** File picker as one full-width row: clicking anywhere opens the chooser. */
+/** File picker row: only the button opens the chooser, the name is text. */
 export function fileField(label: string, input: HTMLInputElement): HTMLElement {
   input.classList.add('hidden');
   const name = el('span', { class: 'file-name' }, '未选择文件');
   input.addEventListener('change', () => {
     name.textContent = input.files?.[0]?.name ?? '未选择文件';
   });
-  const row = el('button', { class: 'file-row', type: 'button' },
-    el('span', { class: 'file-btn' }, '选择文件'), name, input);
-  row.addEventListener('click', () => input.click());
-  return field(label, row);
+  const pick = btn('选择文件', 'btn btn-small file-pick', () => input.click());
+  // Not a <label>: label clicks would forward to the hidden input and open
+  // the chooser from anywhere on the row.
+  return el('div', { class: 'field' },
+    el('span', { class: 'field-label' }, label),
+    el('span', { class: 'file-row' }, pick, name, input));
 }
 
 export function fmtBytes(n: number): string {
