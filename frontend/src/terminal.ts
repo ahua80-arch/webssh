@@ -13,6 +13,15 @@ const TERM_THEMES: Record<ResolvedTheme, Record<string, string>> = {
     background: '#0b0e14', foreground: '#d6deeb', cursor: '#7ee787',
     selectionBackground: '#264f78', black: '#1c2433', brightBlack: '#5b6b82',
   },
+  eye: {
+    background: '#272b26', foreground: '#d9d6c7', cursor: '#a3c585',
+    selectionBackground: '#3d4a3a', black: '#333833', brightBlack: '#8a917f',
+    red: '#e08a7a', green: '#9ec97f', yellow: '#d9b96a', blue: '#8fb3d9',
+    magenta: '#c4a3d9', cyan: '#7fc4bd', white: '#e6e2d4',
+    brightRed: '#eda08f', brightGreen: '#b5d99a', brightYellow: '#e8cc85',
+    brightBlue: '#a9c6e6', brightMagenta: '#d4bce8', brightCyan: '#9ad4cc',
+    brightWhite: '#f2eee0',
+  },
   light: {
     background: '#ffffff', foreground: '#1c2735', cursor: '#047857',
     selectionBackground: '#bfdbfe', black: '#334155', brightBlack: '#64748b',

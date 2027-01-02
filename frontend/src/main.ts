@@ -147,9 +147,9 @@ function codesBlock(codes: string[], recoveryKey?: string): HTMLElement {
 function themeToggleButton(extraClass = ''): HTMLButtonElement {
   const b = btn('', `btn btn-ghost btn-small theme-toggle ${extraClass}`, () => toggleTheme());
   const sync = () => {
-    const dark = resolvedTheme() === 'dark';
-    b.textContent = dark ? '☀ 浅色' : '☾ 深色';
-    b.title = '切换深色/浅色主题（设置里可改回跟随系统）';
+    const cur = resolvedTheme();
+    b.textContent = cur === 'light' ? '◐ 护眼' : cur === 'eye' ? '☾ 深色' : '☀ 浅色';
+    b.title = '切换主题：浅色 → 护眼 → 深色（设置里可改回跟随系统）';
   };
   sync();
   onThemeChange(sync);
@@ -1509,6 +1509,7 @@ function renderSettings(body: HTMLElement, info: SettingsInfo, refresh: () => vo
   const themeSelect = el('select', {},
     el('option', { value: 'system' }, '跟随系统'),
     el('option', { value: 'light' }, '浅色'),
+    el('option', { value: 'eye' }, '护眼'),
     el('option', { value: 'dark' }, '深色'));
   themeSelect.value = themePref();
   themeSelect.addEventListener('change', () => setThemePref(themeSelect.value as ThemePref));

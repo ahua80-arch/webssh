@@ -24,8 +24,20 @@
   --term-bg: #ffffff; --editor-bg: #ffffff;
   --overlay: rgba(15,23,42,.45); --shadow: rgba(15,23,42,.18); --shadow-strong: rgba(15,23,42,.25);
 }
+:root[data-theme="eye"] {
+  color-scheme: dark;
+  --bg: #22261f; --bg2: #2a2f28; --bg3: #333931; --border: #414a3f;
+  --text: #ddd9ca; --muted: #a3a893; --accent: #7fae6d; --accent2: #5d8a4e;
+  --green: #9ec97f; --red: #e08a7a; --amber: #d9b96a;
+  --hover: #3a4238; --card-hover-border: #55624f; --dir: #a9c6e6;
+  --danger-bg: #6e352c; --danger-border: #8a453a; --danger-text: #f3d9d2;
+  --error-bg: #3d2a26; --warn-bg: #3d3524; --warn-border: #7a6535; --warn-text: #ecd9a8;
+  --success-border: #4e7a45; --success-text: #cfe6c2;
+  --term-bg: #272b26; --editor-bg: #272b26;
+  --overlay: rgba(10,12,8,.6); --shadow: rgba(0,0,0,.4); --shadow-strong: rgba(0,0,0,.5);
+}
 @media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) {
+  :root:not([data-theme="dark"]):not([data-theme="eye"]) {
     color-scheme: light;
     --bg: #f4f6fa; --bg2: #ffffff; --bg3: #eef1f6; --border: #d3dae4;
     --text: #1c2735; --muted: #5b6b80; --accent: #2563eb; --accent2: #1d4ed8;

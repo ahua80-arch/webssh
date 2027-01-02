@@ -33,8 +33,17 @@ const lightTheme = EditorView.theme({
   '.cm-cursor': { borderLeftColor: '#1c2735' },
 }, { dark: false });
 
+const eyeTheme = EditorView.theme({
+  '&': { backgroundColor: '#272b26', color: '#d9d6c7' },
+  '.cm-gutters': { backgroundColor: '#2e332d', color: '#8a917f', borderRight: '1px solid #3d443c' },
+  '.cm-activeLine': { backgroundColor: '#30362f' },
+  '.cm-activeLineGutter': { backgroundColor: '#363d35' },
+  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: '#3d4a3a' },
+  '.cm-cursor': { borderLeftColor: '#d9d6c7' },
+}, { dark: true });
+
 function themeExtension(theme: ResolvedTheme): Extension {
-  return theme === 'dark' ? oneDark : lightTheme;
+  return theme === 'dark' ? oneDark : theme === 'eye' ? [oneDark, eyeTheme] : lightTheme;
 }
 
 function languageFor(path: string): Extension[] {
