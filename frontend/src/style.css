@@ -242,7 +242,9 @@ textarea.key-area { resize: vertical; font-size: 12px; }
 /* Host form: compact enough to fit without scrolling on desktop. */
 .host-form { padding: 14px 18px; }
 .host-form .field { margin-bottom: 9px; gap: 4px; }
-.host-form input[type="text"], .host-form input[type="password"], .host-form select { padding: 7px 10px; }
+.host-form input[type="text"], .host-form input[type="password"], .host-form select {
+  padding: 7px 10px; height: 38px; box-sizing: border-box;
+}
 .host-form .check-row { margin: 2px 0; }
 .host-form .modal-actions { margin-top: 8px; }
 .host-form .stack { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
