@@ -49,9 +49,10 @@ export class TerminalSession {
     this.container = container;
     this.cb = cb;
     this.term = new Terminal({
-      cursorBlink: true,
-      // Keep a solid block cursor even when the terminal loses focus;
-      // the default hollow outline is nearly invisible in light theme.
+      // No blinking: the cursor sometimes stayed in the off phase and
+      // looked gone while typing still worked. Solid block always,
+      // including when unfocused (hollow outline is invisible in light).
+      cursorBlink: false,
       cursorInactiveStyle: 'block',
       fontSize: 14,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
