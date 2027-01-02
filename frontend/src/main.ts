@@ -17,7 +17,7 @@ import {
   initTheme, toggleTheme, onThemeChange, resolvedTheme, themePref, setThemePref,
   type ThemePref,
 } from './theme';
-import { el, btn, field, textInput, passwordInput, secretField, downloadBlob } from './dom';
+import { el, btn, field, textInput, passwordInput, secretField, fileField, downloadBlob } from './dom';
 import type { TerminalSession, TermState } from './terminal';
 import type { SftpPanel } from './sftp';
 import './style.css';
@@ -1243,7 +1243,7 @@ function importHostsDialog(): void {
   });
   const body = el('div', { class: 'modal-body' },
     el('p', { class: 'modal-text' }, '选择 JSON 文件或粘贴 JSON 数组，在本机解析校验，导入后加密保存到保险库。'),
-    field('JSON 文件', fileInput),
+    fileField('JSON 文件', fileInput),
     field('JSON 数组', area), err.node,
     el('div', { class: 'modal-actions' }, btn('取消', 'btn', () => modal.close()), doImport));
   const modal = showModal('批量导入主机', body, { wide: true });
@@ -1294,7 +1294,7 @@ function importVaultDialog(): void {
     } finally { doImport.disabled = false; }
   });
   const body = el('div', { class: 'modal-body' },
-    field('保险库文件', fileInput),
+    fileField('保险库文件', fileInput),
     secretField('主密码 / 恢复密钥', password),
     el('label', { class: 'check-row' }, useRecovery, el('span', {}, '上面填的是恢复密钥')),
     el('label', { class: 'check-row' }, modeMerge, el('span', {}, '合并（相同 ID 以导入为准）')),
