@@ -57,7 +57,7 @@ export class TerminalSession {
       // unreadable; adjust foregrounds below this ratio (to white on
       // green). Normal colored text on the theme background already
       // exceeds it and is untouched.
-      minimumContrastRatio: 3.5,
+      minimumContrastRatio: 4.5,
       theme: TERM_THEMES[resolvedTheme()],
     });
     this.term.loadAddon(this.fit);
