@@ -14,11 +14,11 @@ const TERM_THEMES: Record<ResolvedTheme, Record<string, string>> = {
     selectionBackground: '#264f78', black: '#1c2433', brightBlack: '#5b6b82',
   },
   light: {
-    background: '#ffffff', foreground: '#1c2735', cursor: '#047857',
+    background: '#ffffff', foreground: '#1c2735', cursor: '#059669',
     selectionBackground: '#bfdbfe', black: '#334155', brightBlack: '#64748b',
-    red: '#dc2626', green: '#047857', yellow: '#b45309', blue: '#1d4ed8',
+    red: '#dc2626', green: '#059669', yellow: '#b45309', blue: '#1d4ed8',
     magenta: '#7c3aed', cyan: '#0e7490', white: '#e2e8f0',
-    brightRed: '#ef4444', brightGreen: '#059669', brightYellow: '#d97706',
+    brightRed: '#ef4444', brightGreen: '#10b981', brightYellow: '#d97706',
     brightBlue: '#2563eb', brightMagenta: '#8b5cf6', brightCyan: '#0891b2',
     brightWhite: '#f8fafc',
   },
@@ -53,10 +53,6 @@ export class TerminalSession {
       fontSize: 14,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       scrollback: 5000,
-      // Programs like apt draw dark text on a saturated green progress
-      // bar; in the light theme that is unreadable. Let xterm adjust the
-      // foreground until it meets a readable contrast ratio.
-      minimumContrastRatio: 4.5,
       theme: TERM_THEMES[resolvedTheme()],
     });
     this.term.loadAddon(this.fit);
