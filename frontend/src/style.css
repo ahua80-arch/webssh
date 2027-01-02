@@ -240,10 +240,10 @@ textarea.key-area { resize: vertical; font-size: 12px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 .form-grid .modal-actions, .form-grid .form-error, .form-grid .check-row, .form-grid .span-2 { grid-column: 1 / -1; }
 /* Host form: compact enough to fit without scrolling on desktop. */
-.host-form { padding: 14px 18px; }
-.host-form .field { margin-bottom: 9px; gap: 4px; }
+.host-form { padding: 12px 18px; }
+.host-form .field { margin-bottom: 7px; gap: 3px; }
 .host-form input[type="text"], .host-form input[type="password"], .host-form select {
-  padding: 7px 10px; height: 38px; box-sizing: border-box;
+  padding: 6px 10px; height: 34px; box-sizing: border-box;
 }
 .host-form .check-row { margin: 2px 0; }
 .host-form .modal-actions { margin-top: 8px; }

@@ -1096,7 +1096,7 @@ function hostForm(existing?: VaultHost): void {
   authMethod.value = h.authMethod;
   const password = passwordInput('off');
   password.value = h.password ?? '';
-  const privateKey = el('textarea', { class: 'key-area mono', rows: '7', spellcheck: 'false', placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----' });
+  const privateKey = el('textarea', { class: 'key-area mono', rows: '5', spellcheck: 'false', placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----' });
   privateKey.value = h.privateKey ?? '';
   const keyFile = el('input', { type: 'file', class: 'hidden' });
   keyFile.addEventListener('change', async () => {
