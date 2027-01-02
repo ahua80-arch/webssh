@@ -238,7 +238,15 @@ textarea.key-area { resize: vertical; font-size: 12px; }
 .modal-body { padding: 18px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
-.form-grid .modal-actions, .form-grid .form-error, .form-grid .check-row { grid-column: 1 / -1; }
+.form-grid .modal-actions, .form-grid .form-error, .form-grid .check-row, .form-grid .span-2 { grid-column: 1 / -1; }
+/* Host form: compact enough to fit without scrolling on desktop. */
+.host-form { padding: 14px 18px; }
+.host-form .field { margin-bottom: 9px; gap: 4px; }
+.host-form input[type="text"], .host-form input[type="password"], .host-form select { padding: 7px 10px; }
+.host-form .check-row { margin: 2px 0; }
+.host-form .modal-actions { margin-top: 8px; }
+.host-form .stack { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.host-form textarea.key-area { width: 100%; }
 .fp-box { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; line-height: 1.9; }
 .fp-text { word-break: break-all; color: var(--amber); }
 .fp-old { word-break: break-all; color: var(--muted); text-decoration: line-through; }

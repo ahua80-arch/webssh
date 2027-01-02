@@ -1096,7 +1096,7 @@ function hostForm(existing?: VaultHost): void {
   authMethod.value = h.authMethod;
   const password = passwordInput('off');
   password.value = h.password ?? '';
-  const privateKey = el('textarea', { class: 'key-area mono', rows: '6', spellcheck: 'false', placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----' });
+  const privateKey = el('textarea', { class: 'key-area mono', rows: '7', spellcheck: 'false', placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----' });
   privateKey.value = h.privateKey ?? '';
   const keyFile = el('input', { type: 'file', class: 'hidden' });
   keyFile.addEventListener('change', async () => {
@@ -1110,8 +1110,10 @@ function hostForm(existing?: VaultHost): void {
   const err = errorLine();
 
   const pwField = secretField('密码', password);
+  pwField.classList.add('span-2');
   const keyField = field('私钥', el('span', { class: 'stack' }, privateKey,
     btn('从文件选择私钥', 'btn btn-small', () => keyFile.click()), keyFile));
+  keyField.classList.add('span-2');
   const syncAuth = () => {
     pwField.classList.toggle('hidden', authMethod.value !== 'password');
     keyField.classList.toggle('hidden', authMethod.value !== 'publickey');
@@ -1156,7 +1158,7 @@ function hostForm(existing?: VaultHost): void {
       void saveVault();
   });
 
-  const body = el('div', { class: 'modal-body form-grid' },
+  const body = el('div', { class: 'modal-body form-grid host-form' },
     field('别名', alias), field('分组', group),
     field('主机地址', host), field('端口', port),
     field('用户名', username), field('认证方式', authMethod),
