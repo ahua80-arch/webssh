@@ -91,18 +91,6 @@ export class TerminalSession {
       }
     };
     this.term.onData(sendInput);
-    // Bypass the IME for plain ASCII typing: intercept the keydown before
-    // composition starts and send the character directly, so a forgotten
-    // Chinese IME never swallows shell commands. Paste (incl. Chinese
-    // text) still goes through onData untouched.
-    this.term.attachCustomKeyEventHandler((ev) => {
-      if (ev.type !== 'keydown' || ev.ctrlKey || ev.metaKey || ev.altKey) return true;
-      if (ev.key.length === 1 && ev.key >= ' ' && ev.key <= '~') {
-        sendInput(ev.key);
-        return false;
-      }
-      return true;
-    });
     this.term.onResize(({ cols, rows }) => {
       if (this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
