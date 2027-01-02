@@ -67,6 +67,17 @@ export class TerminalSession {
     this.term.loadAddon(this.fit);
     this.term.loadAddon(new WebLinksAddon());
     this.term.open(container);
+    // Read-only helper textarea: the IME cannot start composition in it,
+    // so it never re-commits typed letters on Enter (which duplicated
+    // commands). Keydown/paste events still fire and xterm handles them.
+    const helper = container.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea');
+    if (helper) {
+      helper.readOnly = true;
+      helper.setAttribute('autocapitalize', 'none');
+      helper.setAttribute('autocomplete', 'off');
+      helper.setAttribute('autocorrect', 'off');
+      helper.spellcheck = false;
+    }
     // Clicking anywhere in the terminal area must focus the input textarea,
     // even if focus was lost to a modal/button after connecting.
     container.addEventListener('pointerdown', () => this.term.focus());
