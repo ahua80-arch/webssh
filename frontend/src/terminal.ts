@@ -76,16 +76,24 @@ export class TerminalSession {
     this.term.loadAddon(this.fit);
     this.term.loadAddon(new WebLinksAddon());
     this.term.open(container);
-    // Read-only helper textarea: the IME cannot start composition in it,
-    // so it never re-commits typed letters on Enter (which duplicated
-    // commands). Keydown/paste events still fire and xterm handles them.
+    // Suppress IME composition in the helper textarea (a forgotten Chinese
+    // IME otherwise swallows shell commands and re-commits them on Enter).
+    // Capture-phase stopPropagation keeps xterm's own composition handling
+    // from ever seeing it. The textarea stays editable so the right-click
+    // Paste menu keeps working (readOnly removed it).
     const helper = container.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea');
     if (helper) {
-      helper.readOnly = true;
       helper.setAttribute('autocapitalize', 'none');
       helper.setAttribute('autocomplete', 'off');
       helper.setAttribute('autocorrect', 'off');
       helper.spellcheck = false;
+      for (const type of ['compositionstart', 'compositionupdate', 'compositionend']) {
+        helper.addEventListener(type, (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          helper.value = '';
+        }, true);
+      }
     }
     // Clicking anywhere in the terminal area must focus the input textarea,
     // even if focus was lost to a modal/button after connecting.
@@ -100,6 +108,16 @@ export class TerminalSession {
       }
     };
     this.term.onData(sendInput);
+    // Plain ASCII goes straight to the server, bypassing the IME entirely;
+    // composition events are suppressed above so nothing is sent twice.
+    this.term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== 'keydown' || ev.ctrlKey || ev.metaKey || ev.altKey) return true;
+      if (ev.key.length === 1 && ev.key >= ' ' && ev.key <= '~') {
+        sendInput(ev.key);
+        return false;
+      }
+      return true;
+    });
     this.term.onResize(({ cols, rows }) => {
       if (this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
