@@ -1105,7 +1105,6 @@ function hostForm(existing?: VaultHost): void {
     keyFile.value = '';
   });
   const initialCommand = textInput({ value: h.initialCommand, placeholder: '连接后自动执行（可空）' });
-  const term = textInput({ value: h.term });
   const fingerprint = textInput({ value: h.fingerprint, placeholder: 'SHA256:…（首次连接自动保存）' });
   const err = errorLine();
 
@@ -1142,7 +1141,7 @@ function hostForm(existing?: VaultHost): void {
       password: authMethod.value === 'password' ? password.value : '',
       privateKey: authMethod.value === 'publickey' ? privateKey.value.trim() : '',
       initialCommand: initialCommand.value,
-      term: term.value.trim() || 'xterm-256color',
+      term: h.term || 'xterm-256color',
       fingerprint: fingerprint.value.trim(),
       updatedAt: Date.now(),
     };
@@ -1163,7 +1162,7 @@ function hostForm(existing?: VaultHost): void {
     field('主机地址', host), field('端口', port),
     field('用户名', username), field('认证方式', authMethod),
     pwField, keyField,
-    field('备注', note), field('终端类型 (TERM)', term),
+    field('备注', note), field('初始命令', initialCommand),
     field('初始命令', initialCommand), field('主机指纹', fingerprint),
     el('label', { class: 'check-row' }, pinned, el('span', {}, '置顶')),
     err.node,
